@@ -1,0 +1,58 @@
+name: "VeriEvolve Superoptimizer"
+description: "Proof-gated evolutionary Python optimization with paired statistical benchmarking, SARIF, and SLSA v1.0 provenance."
+branding:
+  icon: "shield"
+  color: "gray-dark"
+
+inputs:
+  target:
+    description: "Target Python file containing # EVOLVE-BLOCK-START / END"
+    required: true
+  function:
+    description: "Target function name"
+    required: true
+  harness:
+    description: "Optional input-generator harness path"
+    required: false
+    default: ""
+  provider:
+    description: "Mutation provider (auto, gemini, openai, demo)"
+    required: false
+    default: "auto"
+  generations:
+    description: "Number of evolutionary proposals"
+    required: false
+    default: "10"
+  export_dir:
+    description: "Output directory for patches and cryptographic attestations"
+    required: false
+    default: "verievolve_artifacts"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install VeriEvolve
+      shell: bash
+      run: pip install "${{ github.action_path }}"
+    - name: Execute VeriEvolve Verification Loop
+      shell: bash
+      env:
+        VE_TARGET: ${{ inputs.target }}
+        VE_FUNCTION: ${{ inputs.function }}
+        VE_HARNESS: ${{ inputs.harness }}
+        VE_PROVIDER: ${{ inputs.provider }}
+        VE_GENERATIONS: ${{ inputs.generations }}
+        VE_EXPORT_DIR: ${{ inputs.export_dir }}
+      run: |
+        ARGS=(
+          run "$VE_TARGET"
+          --fn "$VE_FUNCTION"
+          --provider "$VE_PROVIDER"
+          --generations "$VE_GENERATIONS"
+          --export-dir "$VE_EXPORT_DIR"
+        )
+        if [ -n "$VE_HARNESS" ]; then
+          ARGS+=(--harness "$VE_HARNESS")
+        fi
+        verievolve "${ARGS[@]}"
+        verievolve verify-ledger "$VE_EXPORT_DIR/audit_ledger.jsonl"

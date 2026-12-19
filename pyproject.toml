@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "verievolve"
+version = "1.0.0"
+description = "Enterprise proof-gated evolutionary code superoptimizer with zero-trust sandboxing, paired statistical verification, and SLSA/SARIF cryptographic provenance."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+  {name = "Jacob Dishongh"}
+]
+keywords = [
+  "superoptimization",
+  "evolutionary-algorithms",
+  "formal-verification",
+  "ai-security",
+  "map-elites",
+  "slsa",
+  "sarif"
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Information Technology",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Security",
+  "Topic :: Software Development :: Compilers",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.optional-dependencies]
+gemini = ["google-genai>=1.0.0"]
+formal = ["z3-solver>=4.13.0"]
+dev = ["pytest>=8.0.0", "ruff>=0.6.0", "mypy>=1.11.0"]
+
+[project.scripts]
+verievolve = "verievolve.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/jdishongh3/verievolve"
+Repository = "https://github.com/jdishongh3/verievolve"
+Issues = "https://github.com/jdishongh3/verievolve/issues"
+Security = "https://github.com/jdishongh3/verievolve/blob/main/SECURITY.md"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

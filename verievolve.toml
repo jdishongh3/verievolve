@@ -1,0 +1,31 @@
+[policy]
+allowed_imports = ["math", "collections", "itertools", "bisect", "heapq", "array", "operator"]
+max_cyclomatic_complexity = 25
+max_ast_bloat_ratio = 3.5
+max_memory_kb = 65536
+float_rtol = 1e-9
+float_atol = 1e-12
+
+[sandbox]
+driver = "auto"               # "auto" | "container" | "subprocess"
+require_container = false     # Set true in regulated CI runners
+container_image = "python:3.12-slim"
+container_runtime = ""        # Set "runsc" for gVisor isolation
+timeout_sec = 6.0
+memory_limit_mb = 512
+cpu_limit = "1.0"
+
+[verification]
+fuzz_iterations = 24
+benchmark_pairs = 11          # Interleaved AB/BA distinct trials
+significance_alpha = 0.05     # One-sided paired Student's t-test p-value threshold
+min_speedup_x = 1.05          # Minimum required wall-clock speedup
+enable_z3_check = true
+
+[evolution]
+generations = 6
+num_islands = 2
+migration_interval = 3
+workers = 4
+max_budget_usd = 2.50
+plateau_patience = 8

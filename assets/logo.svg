@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <rect width="256" height="256" rx="36" fill="#0B0D10"/>
+  <!-- Outer symmetrical shield -->
+  <path d="M128 28L204 58V124C204 173.5 171.4 213.8 128 228C84.6 213.8 52 173.5 52 124V58L128 28Z"
+        stroke="#F4F6F8" stroke-width="12" stroke-linejoin="round"/>
+  <!-- Inner deterministic archway gate -->
+  <path d="M88 190V118C88 95.9 105.9 78 128 78C150.1 78 168 95.9 168 118V190"
+        stroke="#F4F6F8" stroke-width="10" stroke-linecap="round"/>
+  <!-- Ascending evolutionary trajectory chevron -->
+  <path d="M104 146L128 122L152 146"
+        stroke="#F4F6F8" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M112 172L128 156L144 172"
+        stroke="#F4F6F8" stroke-width="9" stroke-linecap="round" stroke-linejoin="round" opacity="0.75"/>
+</svg>
