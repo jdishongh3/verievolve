@@ -267,6 +267,36 @@ def count_anomalous_windows(latencies_ms: list[int], threshold_sum: int) -> int:
         self.assertGreater(res.speedup_x, 2.0)
         self.assertTrue(res.statistically_significant)
 
+    def test_sandbox_sigxcpu_and_windows_container_daemon_handling(self) -> None:
+        from unittest import mock
+
+        from verievolve.config import SandboxSettings
+        from verievolve.sandbox import (
+            RootlessContainerDriver,
+            SubprocessSandboxDriver,
+            _probe_container_engine,
+        )
+
+        # Windows Docker daemon (OSType=windows) must not be selected for Linux-hardened flags
+        win_probe = mock.Mock(returncode=0, stdout="windows\n", stderr="")
+        with mock.patch("verievolve.sandbox.shutil.which", side_effect=lambda b: "/usr/bin/docker" if b == "docker" else None), \
+             mock.patch("verievolve.sandbox.subprocess.run", return_value=win_probe):
+            self.assertIsNone(_probe_container_engine())
+
+        linux_probe = mock.Mock(returncode=0, stdout="linux\n", stderr="")
+        with mock.patch("verievolve.sandbox.shutil.which", side_effect=lambda b: "/usr/bin/docker" if b == "docker" else None), \
+             mock.patch("verievolve.sandbox.subprocess.run", return_value=linux_probe):
+            self.assertEqual(_probe_container_engine(), "docker")
+
+        # SIGXCPU return codes (-24 direct, 152 container) map deterministically to timed_out=True
+        for rc in (-24, 152):
+            sigxcpu_proc = mock.Mock(returncode=rc, stdout="", stderr="")
+            with mock.patch("verievolve.sandbox.subprocess.run", return_value=sigxcpu_proc):
+                sub_res = SubprocessSandboxDriver(SandboxSettings(timeout_sec=1.5)).execute_worker("pass", "{}")
+                self.assertTrue(sub_res.timed_out)
+                ctr_res = RootlessContainerDriver("docker", SandboxSettings(timeout_sec=1.5)).execute_worker("pass", "{}")
+                self.assertTrue(ctr_res.timed_out)
+
 
 if __name__ == "__main__":
     unittest.main()

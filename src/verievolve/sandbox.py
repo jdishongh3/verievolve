@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import os
+import secrets
 import shutil
+import signal
 import subprocess
 import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from verievolve.config import SandboxSettings
+
+_SIGXCPU_NUM: int = getattr(signal, "SIGXCPU", 24)
+_CPU_TIMEOUT_RETURNCODES: frozenset[int] = frozenset({-_SIGXCPU_NUM, 128 + _SIGXCPU_NUM})
+
+
+def _is_cpu_timeout_returncode(returncode: int) -> bool:
+    return returncode in _CPU_TIMEOUT_RETURNCODES
 
 
 @dataclass(frozen=True)
@@ -55,6 +64,14 @@ class SubprocessSandboxDriver(SandboxDriver):
                 timeout=self.settings.timeout_sec,
                 env=minimal_env,
             )
+            if _is_cpu_timeout_returncode(proc.returncode):
+                return RawSandboxResult(
+                    timed_out=True,
+                    returncode=proc.returncode,
+                    stdout="",
+                    stderr=f"Exceeded {self.settings.timeout_sec}s CPU execution limit (SIGXCPU).",
+                    driver_name=self.name,
+                )
             return RawSandboxResult(
                 timed_out=False,
                 returncode=proc.returncode,
@@ -83,11 +100,14 @@ class RootlessContainerDriver(SandboxDriver):
         return f"container:{self.engine_binary}{rt}"
 
     def execute_worker(self, worker_script: str, stdin_json: str) -> RawSandboxResult:
+        container_name = f"verievolve-{secrets.token_hex(6)}"
         cmd = [
             self.engine_binary,
             "run",
             "--rm",
             "-i",
+            "--name",
+            container_name,
             "--network=none",
             "--read-only",
             "--cap-drop=ALL",
@@ -115,6 +135,14 @@ class RootlessContainerDriver(SandboxDriver):
                 capture_output=True,
                 timeout=self.settings.timeout_sec + 4.0,
             )
+            if _is_cpu_timeout_returncode(proc.returncode):
+                return RawSandboxResult(
+                    timed_out=True,
+                    returncode=proc.returncode,
+                    stdout="",
+                    stderr=f"Container exceeded {self.settings.timeout_sec}s CPU limit (SIGXCPU).",
+                    driver_name=self.name,
+                )
             return RawSandboxResult(
                 timed_out=False,
                 returncode=proc.returncode,
@@ -123,6 +151,15 @@ class RootlessContainerDriver(SandboxDriver):
                 driver_name=self.name,
             )
         except subprocess.TimeoutExpired:
+            try:
+                subprocess.run(
+                    [self.engine_binary, "rm", "-f", container_name],
+                    capture_output=True,
+                    timeout=5.0,
+                    text=True,
+                )
+            except Exception:
+                pass
             return RawSandboxResult(
                 timed_out=True,
                 returncode=-9,
@@ -139,12 +176,14 @@ def _probe_container_engine() -> str | None:
             continue
         try:
             probe = subprocess.run(
-                [resolved, "info"],
+                [resolved, "info", "--format", "{{.OSType}}"],
                 capture_output=True,
                 timeout=2.5,
                 text=True,
             )
-            if probe.returncode == 0:
+            # Linux-hardened container flags (--cap-drop=ALL, --read-only, --pids-limit,
+            # --user=65534:65534, python:3.12-slim) require a Linux container engine.
+            if probe.returncode == 0 and probe.stdout.strip().lower() == "linux":
                 return binary
         except Exception:
             continue
@@ -157,7 +196,7 @@ def create_sandbox_driver(settings: SandboxSettings) -> SandboxDriver:
         engine = _probe_container_engine()
         if not engine:
             raise RuntimeError(
-                "Sandbox policy requested container isolation, but neither podman nor docker daemon is reachable."
+                "Sandbox policy requested container isolation, but neither podman nor docker Linux daemon is reachable."
             )
         return RootlessContainerDriver(engine, settings)
 
@@ -167,7 +206,7 @@ def create_sandbox_driver(settings: SandboxSettings) -> SandboxDriver:
             return RootlessContainerDriver(engine, settings)
         if settings.require_container:
             raise RuntimeError(
-                "require_container=true is set in policy, and no container runtime was detected."
+                "require_container=true is set in policy, and no Linux container runtime was detected."
             )
         return SubprocessSandboxDriver(settings)
 
