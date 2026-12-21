@@ -288,10 +288,10 @@ def count_anomalous_windows(latencies_ms: list[int], threshold_sum: int) -> int:
              mock.patch("verievolve.sandbox.subprocess.run", return_value=linux_probe):
             self.assertEqual(_probe_container_engine(), "docker")
 
-        # SIGXCPU return codes (-24 direct, 152 container) map deterministically to timed_out=True
-        for rc in (-24, 152):
-            sigxcpu_proc = mock.Mock(returncode=rc, stdout="", stderr="")
-            with mock.patch("verievolve.sandbox.subprocess.run", return_value=sigxcpu_proc):
+        # SIGXCPU (-24/152) and SIGALRM (-14/142) return codes map deterministically to timed_out=True
+        for rc in (-24, 152, -14, 142):
+            sig_proc = mock.Mock(returncode=rc, stdout="", stderr="")
+            with mock.patch("verievolve.sandbox.subprocess.run", return_value=sig_proc):
                 sub_res = SubprocessSandboxDriver(SandboxSettings(timeout_sec=1.5)).execute_worker("pass", "{}")
                 self.assertTrue(sub_res.timed_out)
                 ctr_res = RootlessContainerDriver("docker", SandboxSettings(timeout_sec=1.5)).execute_worker("pass", "{}")

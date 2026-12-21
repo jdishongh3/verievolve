@@ -28,9 +28,14 @@ mem_mb = int(payload["memory_limit_mb"])
 
 try:
     import resource
-    cpu_sec = max(2, int(math.ceil(float(payload["timeout_sec"]))))
-    resource.setrlimit(resource.RLIMIT_CPU, (cpu_sec, cpu_sec))
+    import signal
+    timeout_f = max(0.5, float(payload["timeout_sec"]))
+    cpu_sec = max(2, int(math.ceil(timeout_f)))
+    # Distinct soft/hard limits ensure the Linux kernel delivers SIGXCPU before SIGKILL.
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_sec, cpu_sec + 1))
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+    if hasattr(signal, "setitimer") and hasattr(signal, "ITIMER_REAL"):
+        signal.setitimer(signal.ITIMER_REAL, timeout_f)
     if sys.platform.startswith("linux"):
         resource.setrlimit(resource.RLIMIT_AS, (mem_mb * 1024 * 1024, mem_mb * 1024 * 1024))
 except Exception:

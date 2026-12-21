@@ -6,17 +6,30 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from verievolve.config import SandboxSettings
 
 _SIGXCPU_NUM: int = getattr(signal, "SIGXCPU", 24)
-_CPU_TIMEOUT_RETURNCODES: frozenset[int] = frozenset({-_SIGXCPU_NUM, 128 + _SIGXCPU_NUM})
+_SIGALRM_NUM: int = getattr(signal, "SIGALRM", 14)
+_SIGKILL_NUM: int = getattr(signal, "SIGKILL", 9)
+_EXPLICIT_TIMEOUT_RETURNCODES: frozenset[int] = frozenset({
+    -_SIGXCPU_NUM,
+    128 + _SIGXCPU_NUM,
+    -_SIGALRM_NUM,
+    128 + _SIGALRM_NUM,
+})
+_KILL_RETURNCODES: frozenset[int] = frozenset({-_SIGKILL_NUM, 128 + _SIGKILL_NUM})
 
 
-def _is_cpu_timeout_returncode(returncode: int) -> bool:
-    return returncode in _CPU_TIMEOUT_RETURNCODES
+def _is_timeout_returncode(returncode: int, elapsed_sec: float, timeout_sec: float, stderr: str) -> bool:
+    if returncode in _EXPLICIT_TIMEOUT_RETURNCODES:
+        return True
+    if returncode in _KILL_RETURNCODES and not stderr.strip() and elapsed_sec >= max(0.5, timeout_sec * 0.8):
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -55,6 +68,7 @@ class SubprocessSandboxDriver(SandboxDriver):
                 val = os.environ.get(key)
                 if val:
                     minimal_env[key] = val
+        t0 = time.monotonic()
         try:
             proc = subprocess.run(
                 [sys.executable, "-I", "-B", "-c", worker_script],
@@ -64,12 +78,13 @@ class SubprocessSandboxDriver(SandboxDriver):
                 timeout=self.settings.timeout_sec,
                 env=minimal_env,
             )
-            if _is_cpu_timeout_returncode(proc.returncode):
+            elapsed = time.monotonic() - t0
+            if _is_timeout_returncode(proc.returncode, elapsed, self.settings.timeout_sec, proc.stderr):
                 return RawSandboxResult(
                     timed_out=True,
                     returncode=proc.returncode,
                     stdout="",
-                    stderr=f"Exceeded {self.settings.timeout_sec}s CPU execution limit (SIGXCPU).",
+                    stderr=f"Exceeded {self.settings.timeout_sec}s execution timeout.",
                     driver_name=self.name,
                 )
             return RawSandboxResult(
@@ -127,6 +142,7 @@ class RootlessContainerDriver(SandboxDriver):
             "-c",
             worker_script,
         ])
+        t0 = time.monotonic()
         try:
             proc = subprocess.run(
                 cmd,
@@ -135,12 +151,13 @@ class RootlessContainerDriver(SandboxDriver):
                 capture_output=True,
                 timeout=self.settings.timeout_sec + 4.0,
             )
-            if _is_cpu_timeout_returncode(proc.returncode):
+            elapsed = time.monotonic() - t0
+            if _is_timeout_returncode(proc.returncode, elapsed, self.settings.timeout_sec, proc.stderr):
                 return RawSandboxResult(
                     timed_out=True,
                     returncode=proc.returncode,
                     stdout="",
-                    stderr=f"Container exceeded {self.settings.timeout_sec}s CPU limit (SIGXCPU).",
+                    stderr=f"Container exceeded {self.settings.timeout_sec}s timeout.",
                     driver_name=self.name,
                 )
             return RawSandboxResult(
