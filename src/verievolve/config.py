@@ -1,22 +1,19 @@
 from __future__ import annotations
 
 import ast
+import importlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 
 def _parse_toml_compat(text: str) -> dict[str, Any]:
-    try:
-        import tomllib  # Python 3.11+
-        return tomllib.loads(text)
-    except ImportError:
-        pass
-    try:
-        import tomli  # type: ignore
-        return tomli.loads(text)
-    except ImportError:
-        pass
+    for mod_name in ("tomllib", "tomli"):
+        try:
+            mod = importlib.import_module(mod_name)
+            return cast(dict[str, Any], mod.loads(text))
+        except ImportError:
+            continue
 
     # Lightweight zero-dependency TOML section/key-value parser for Python 3.10 air-gapped hosts
     root: dict[str, Any] = {}
