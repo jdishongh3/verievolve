@@ -381,7 +381,7 @@ def _optional_z3_check(harness_source: str | None, candidate_source: str, allowe
         return True, "skipped_z3_not_installed"
 
     harness_ns: dict = {}
-    exec(compile(harness_source, "<z3_harness>", "exec"), harness_ns)
+    exec(compile(harness_source, "<z3_harness>", "exec"), harness_ns)  # noqa: S102
     hook = harness_ns.get("verify_with_z3")
     if not callable(hook):
         return True, "skipped_no_callable_hook"
@@ -408,7 +408,7 @@ def _optional_z3_check(harness_source: str | None, candidate_source: str, allowe
     }
 
     cand_ns: dict = {"__builtins__": safe_builtins}
-    exec(compile(candidate_source, "<z3_cand>", "exec"), cand_ns)
+    exec(compile(candidate_source, "<z3_cand>", "exec"), cand_ns)  # noqa: S102
     ok, msg = hook(z3, cand_ns)
     return bool(ok), str(msg)
 

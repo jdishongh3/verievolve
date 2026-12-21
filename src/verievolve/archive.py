@@ -120,6 +120,7 @@ class LineageArchive:
                 ),
             )
             self._conn.commit()
+            assert cur.lastrowid is not None
             cid = int(cur.lastrowid)
             rec = CandidateRecord(
                 candidate_id=cid,
@@ -188,6 +189,7 @@ class LineageArchive:
                 ),
             )
             self._conn.commit()
+            assert cur.lastrowid is not None
             cid = int(cur.lastrowid)
             rec = CandidateRecord(
                 candidate_id=cid,

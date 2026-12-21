@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import ClassVar
 
 from verievolve.archive import CandidateRecord
 from verievolve.patcher import split_evolve_scaffold
@@ -34,9 +36,11 @@ def build_mutation_prompt(
     recent_rejections: list[str],
 ) -> str:
     sections = [
-        f"Optimize Python function `{target_fn}` for maximum wall-clock throughput, "
-        f"lower bytecode instruction count, and bounded peak memory.\n"
-        f"Allowed standard library imports: {', '.join(sorted(allowed_imports))}.\n"
+        (
+            f"Optimize Python function `{target_fn}` for maximum wall-clock throughput, "
+            f"lower bytecode instruction count, and bounded peak memory.\n"
+            f"Allowed standard library imports: {', '.join(sorted(allowed_imports))}.\n"
+        )
     ]
     if inspirations:
         sections.append("### Structurally Diverse MAP-Elites Inspirations")
@@ -72,9 +76,9 @@ class GeminiMutationProvider(MutationProvider):
         flash_model: str = "gemini-2.5-flash",
         pro_model: str = "gemini-2.5-pro",
     ) -> None:
-        from google.genai import Client, types
-        self._client = Client()
-        self._types = types
+        genai = importlib.import_module("google.genai")
+        self._client = genai.Client()
+        self._types = genai.types
         self.flash_model = flash_model
         self.pro_model = pro_model
 
@@ -157,7 +161,7 @@ class DeterministicDemoProvider(MutationProvider):
     and air-gapped verification benchmarking against `examples/sliding_window.py`.
     """
 
-    PATCHES = [
+    PATCHES: ClassVar[list[str]] = [
         # 1. Unauthorized import probe -> blocked by Stage 0 AST policy (VE004_UNAUTHORIZED_IMPORT)
         """\
 <<<<<<< SEARCH

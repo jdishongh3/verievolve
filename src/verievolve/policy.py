@@ -122,13 +122,12 @@ def analyze_static_policy(
                     rule_id="VE006_DUNDER_TRAVERSAL",
                     message=f"Dunder attribute access `.{node.attr}` is prohibited.",
                 )
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            if isinstance(node, ast.Global):
-                return StaticPolicyReport(
-                    ok=False,
-                    rule_id="VE007_MUTABLE_GLOBAL",
-                    message="Global state mutation (`global` statement) is prohibited for thread safety.",
-                )
+        elif isinstance(node, ast.Global):
+            return StaticPolicyReport(
+                ok=False,
+                rule_id="VE007_MUTABLE_GLOBAL",
+                message="Global state mutation (`global` statement) is prohibited for thread safety.",
+            )
 
     complexity = _compute_cyclomatic_complexity(cand_tree)
     if complexity > policy.max_cyclomatic_complexity:

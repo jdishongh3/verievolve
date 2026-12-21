@@ -1,16 +1,17 @@
-# Enterprise Commercial Architecture & Licensing Playbook
+# Open-Architecture Distribution & Enterprise Deployment Options
 
-VeriEvolve follows an **Open-Core (Apache-2.0)** distribution model designed for frictionless bottom-up engineering adoption paired with high-ACV enterprise control-plane expansion.
+VeriEvolve is distributed under the permissive **Apache License 2.0** for transparent engineering evaluation, self-hosted CI/CD integration, and deterministic verification research. See [`GOVERNANCE_AND_IP.md`](GOVERNANCE_AND_IP.md) for clean `Exhibit A` prior-inventions boundaries.
 
-## Tier Packaging
+## Capability Scope
 
-| Capability | Open Core (Apache-2.0) | Enterprise Self-Hosted VPC |
+| Capability | Open-Architecture Core (Apache-2.0) | Custom Enterprise VPC Integration |
 | :--- | :--- | :--- |
 | Bounded Diff Applier & 5-Stage Verification Cascade | Included | Included |
 | Paired AB/BA Statistical Student's t-Test & PEP 669 Instruction Metering | Included | Included |
-| Rootless Podman / Docker / gVisor Sandbox Driver | Included | Included |
+| Rootless Podman / Docker / gVisor & Isolated Subprocess Sandbox Driver | Included | Included |
 | SLSA v1.0 Provenance, SARIF v2.1.0 & SHA-256/HMAC Audit Ledger | Included | Included |
-| Autonomous GitHub App PR Bot (Nightly Hotspot Profiler -> Verified PRs) | — | Enterprise Add-On |
-| Air-Gapped vLLM / Local Model Router & Multi-Repo Fleet Dashboard | — | Enterprise Add-On |
-| Z3 / CrossHair / Cython & Triton GPU Kernel Equivalency Packs | — | Enterprise Add-On |
-| Hardware KMS / Sigstore Cosign Keyless OIDC Ledger Signing + SLA | — | Enterprise Add-On |
+| Custom CI/PR Automation & Multi-Repo Verification Orchestration | Reference CLI & Action | Advisory / Custom Deployment |
+| Air-Gapped Internal Model Gateway Routing & Fleet Telemetry | OpenAI-Compatible Interface | Advisory / Custom Deployment |
+| Extended Formal Equivalence Packs (Z3 / Domain Harnesses) | Pluggable Hook Interface | Advisory / Custom Deployment |
+
+Organizations exploring custom VPC integration, architecture reviews, or technology licensing may reach out via [`@jdishongh3`](https://github.com/jdishongh3) or LinkedIn.

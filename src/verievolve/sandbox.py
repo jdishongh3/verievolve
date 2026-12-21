@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 import shutil
@@ -22,14 +23,13 @@ _EXPLICIT_TIMEOUT_RETURNCODES: frozenset[int] = frozenset({
     128 + _SIGALRM_NUM,
 })
 _KILL_RETURNCODES: frozenset[int] = frozenset({-_SIGKILL_NUM, 128 + _SIGKILL_NUM})
+_LOGGER = logging.getLogger(__name__)
 
 
 def _is_timeout_returncode(returncode: int, elapsed_sec: float, timeout_sec: float, stderr: str) -> bool:
     if returncode in _EXPLICIT_TIMEOUT_RETURNCODES:
         return True
-    if returncode in _KILL_RETURNCODES and not stderr.strip() and elapsed_sec >= max(0.5, timeout_sec * 0.8):
-        return True
-    return False
+    return returncode in _KILL_RETURNCODES and not stderr.strip() and elapsed_sec >= max(0.5, timeout_sec * 0.8)
 
 
 @dataclass(frozen=True)
@@ -77,6 +77,7 @@ class SubprocessSandboxDriver(SandboxDriver):
                 capture_output=True,
                 timeout=self.settings.timeout_sec,
                 env=minimal_env,
+                check=False,
             )
             elapsed = time.monotonic() - t0
             if _is_timeout_returncode(proc.returncode, elapsed, self.settings.timeout_sec, proc.stderr):
@@ -150,6 +151,7 @@ class RootlessContainerDriver(SandboxDriver):
                 text=True,
                 capture_output=True,
                 timeout=self.settings.timeout_sec + 4.0,
+                check=False,
             )
             elapsed = time.monotonic() - t0
             if _is_timeout_returncode(proc.returncode, elapsed, self.settings.timeout_sec, proc.stderr):
@@ -174,9 +176,10 @@ class RootlessContainerDriver(SandboxDriver):
                     capture_output=True,
                     timeout=5.0,
                     text=True,
+                    check=False,
                 )
-            except Exception:
-                pass
+            except (OSError, subprocess.SubprocessError) as exc:
+                _LOGGER.debug("Container cleanup failed for %s: %s", container_name, exc)
             return RawSandboxResult(
                 timed_out=True,
                 returncode=-9,
@@ -197,12 +200,14 @@ def _probe_container_engine() -> str | None:
                 capture_output=True,
                 timeout=2.5,
                 text=True,
+                check=False,
             )
             # Linux-hardened container flags (--cap-drop=ALL, --read-only, --pids-limit,
             # --user=65534:65534, python:3.12-slim) require a Linux container engine.
             if probe.returncode == 0 and probe.stdout.strip().lower() == "linux":
                 return binary
-        except Exception:
+        except (OSError, subprocess.SubprocessError) as exc:
+            _LOGGER.debug("Container probe skipped for %s: %s", binary, exc)
             continue
     return None
 

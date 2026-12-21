@@ -4,7 +4,11 @@ from verievolve.archive import CandidateRecord, LineageArchive
 from verievolve.attestation import AuditLedger, verify_ledger_file
 from verievolve.config import VeriEvolveConfig, load_config
 from verievolve.engine import EvolutionEngine, EvolutionSummary
-from verievolve.hotspot import HotspotCandidate, scan_repository_hotspots, wrap_function_with_evolve_block
+from verievolve.hotspot import (
+    HotspotCandidate,
+    scan_repository_hotspots,
+    wrap_function_with_evolve_block,
+)
 from verievolve.verifier import EvalOutcome, VerificationCascade
 
 __version__ = "1.0.0"

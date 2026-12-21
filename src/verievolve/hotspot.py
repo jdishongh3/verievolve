@@ -101,8 +101,9 @@ def profile_callable_hotspots(
     finally:
         prof.disable()
     stats = pstats.Stats(prof)
-    ranked = []
-    for (_, line_no, func_name), (_, _, _, cumtime, _) in stats.stats.items():
+    raw_stats: dict[Any, Any] = getattr(stats, "stats", {})
+    ranked: list[tuple[str, int, float]] = []
+    for (_, line_no, func_name), (_, _, _, cumtime, _) in raw_stats.items():
         if not func_name.startswith("<"):
             ranked.append((func_name, line_no, round(cumtime, 6)))
     ranked.sort(key=lambda item: item[2], reverse=True)
