@@ -9,6 +9,14 @@
   Zero-trust sandboxing &bull; Differential &amp; Z3 verification &bull; Interleaved AB/BA statistical benchmarking &bull; SLSA v1.0 &amp; SARIF provenance
 </p>
 
+<p align="center">
+  <a href="https://github.com/jdishongh3/verievolve/actions/workflows/ci.yml"><img src="https://github.com/jdishongh3/verievolve/actions/workflows/ci.yml/badge.svg" alt="CI &amp; Security Attestation"/></a>
+  <a href="https://github.com/jdishongh3/verievolve/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-10b981.svg" alt="Release v1.0.0"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="Apache-2.0 License"/></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-SECURITY.md-f59e0b.svg" alt="Security Policy"/></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB.svg" alt="Python 3.10+"/></a>
+</p>
+
 ---
 
 **VeriEvolve** decouples stochastic AI code generation from production code trust. Point it at an existing bottleneck function in your Python codebase: VeriEvolve uses your baseline implementation as a differential ground-truth oracle, evolves bounded `SEARCH`/`REPLACE` patches across a multi-island 3D MAP-Elites archive, and promotes **only** mutations that survive static AST policy gates, adversarial fuzzing, and interleaved paired statistical benchmarking.
