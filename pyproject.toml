@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "verievolve"
-version = "1.0.0"
+version = "1.1.0"
 description = "Enterprise proof-gated evolutionary code superoptimizer with zero-trust sandboxing, paired statistical verification, and SLSA/SARIF cryptographic provenance."
 readme = "README.md"
 license = "Apache-2.0"

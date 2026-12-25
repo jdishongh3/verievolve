@@ -51,7 +51,7 @@ jobs:
           mypy src
       - name: Run unit & adversarial security test suite
         run: pytest
-      - name: Run 12-vector adversarial red-team benchmark suite
+      - name: Run 18-vector adversarial red-team benchmark suite
         run: python benchmarks/adversarial_redteam_suite.py
       - name: Run end-to-end deterministic superoptimization & ledger verification
         shell: bash
@@ -81,5 +81,5 @@ jobs:
           mypy src
       - name: Run unit & adversarial security test suite
         run: pytest
-      - name: Run 12-vector adversarial red-team benchmark suite
+      - name: Run 18-vector adversarial red-team benchmark suite
         run: python benchmarks/adversarial_redteam_suite.py

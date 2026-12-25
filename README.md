@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/jdishongh3/verievolve/actions/workflows/ci.yml"><img src="https://github.com/jdishongh3/verievolve/actions/workflows/ci.yml/badge.svg" alt="CI &amp; Security Attestation"/></a>
-  <a href="https://github.com/jdishongh3/verievolve/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-10b981.svg" alt="Release v1.0.0"/></a>
+  <a href="https://github.com/jdishongh3/verievolve/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/Release-v1.1.0-10b981.svg" alt="Release v1.1.0"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="Apache-2.0 License"/></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-SECURITY.md-f59e0b.svg" alt="Security Policy"/></a>
   <a href="GOVERNANCE_AND_IP.md"><img src="https://img.shields.io/badge/Governance-Exhibit_A_Clean_IP-64748b.svg" alt="Governance and IP"/></a>
@@ -54,16 +54,19 @@ verievolve run examples/sliding_window.py \
 verievolve verify-ledger ./artifacts/audit_ledger.jsonl
 verievolve inspect ./artifacts/lineage.db
 
-# Run the 12-vector adversarial red-team security suite (RT01-RT12)
+# Discover nested-loop hotspots across a repository
+verievolve scan examples --min-loop-depth 2
+
+# Run the 18-vector adversarial red-team security suite (RT01-RT18)
 python benchmarks/adversarial_redteam_suite.py
 ```
 
-See [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) for verified benchmark telemetry, [SECURITY.md](SECURITY.md) for the `VE000`–`VE014` policy registry and `RT01`–`RT12` red-team matrix, and [GOVERNANCE_AND_IP.md](GOVERNANCE_AND_IP.md) for open-architecture IP boundaries.
+See [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) for verified benchmark telemetry, [SECURITY.md](SECURITY.md) for the `VE000`–`VE014` policy registry and `RT01`–`RT18` red-team matrix, and [GOVERNANCE_AND_IP.md](GOVERNANCE_AND_IP.md) for open-architecture IP boundaries.
 
 ## GitHub Actions CI Integration
 
 ```yaml
-- uses: jdishongh3/verievolve@v1.0.0
+- uses: jdishongh3/verievolve@v1.1.0
   with:
     target: src/analytics/sliding_window.py
     function: sliding_window_max

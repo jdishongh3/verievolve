@@ -1,7 +1,7 @@
 param(
     [string]$RepoSlug = "jdishongh3/verievolve",
     [ValidateSet("public", "private")][string]$Visibility = "public",
-    [string]$Tag = "v1.0.0",
+    [string]$Tag = "v1.1.0",
     [switch]$DirectPythonOnly
 )
 $ErrorActionPreference = "Stop"

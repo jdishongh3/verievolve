@@ -24,8 +24,8 @@ Every rejected mutation is logged with a deterministic rule ID in both `audit_le
 | `VE003_SIGNATURE_DRIFT` | `stage0_policy` | `policy.py` | Candidate altered function parameter names, defaults, or keyword-only args |
 | `VE004_UNAUTHORIZED_IMPORT` | `stage0_policy` | `policy.py` | Import or relative `from`-import outside the policy allowlist |
 | `VE005_BANNED_IDENTIFIER` | `stage0_policy` | `policy.py` | Reference to banned builtins (`eval`, `exec`, `open`, `getattr`, etc.) or `__*` identifiers |
-| `VE006_DUNDER_TRAVERSAL` | `stage0_policy` | `policy.py` | Dunder attribute access (`.__class__`, `.__bases__`, `.__subclasses__`, etc.) |
-| `VE007_MUTABLE_GLOBAL` | `stage0_policy` | `policy.py` | Use of `global` statement violating stateless thread safety |
+| `VE006_DUNDER_TRAVERSAL` | `stage0_policy` | `policy.py` | Dunder attribute access (`.__class__`, `.__bases__`) or frame/coroutine/MRO introspection (`.gi_frame`, `.f_back`, `.f_globals`, `.mro`) |
+| `VE007_MUTABLE_GLOBAL` | `stage0_policy` | `policy.py` | Use of `global`, mutable module-level state assignments (`_CACHE = {}`), or mutable default arguments |
 | `VE008_COMPLEXITY_CAP` | `stage0_policy` | `policy.py` | Cyclomatic complexity exceeds `policy.max_cyclomatic_complexity` |
 | `VE009_AST_BLOAT_CAP` | `stage0_policy` | `policy.py` | AST node ratio vs. baseline exceeds `policy.max_ast_bloat_ratio` |
 | `VE010_TIMEOUT` | `stage1_sandbox_timeout` | `sandbox.py` / `verifier.py` | Worker exceeded `sandbox.timeout_sec` wall-clock or CPU limit |
@@ -34,9 +34,9 @@ Every rejected mutation is logged with a deterministic rule ID in both `audit_le
 | `VE013_MEMORY_CAP` | `stage3_memory_cap` | `verifier.py` | Peak `tracemalloc` heap usage exceeds `policy.max_memory_kb` |
 | `VE014_FORMAL_COUNTEREXAMPLE` | `stage4_z3_formal` | `verifier.py` | Optional Z3 symbolic equivalence harness returned a counterexample |
 
-## Adversarial Red-Team Regression Suite (`RT01`–`RT12`)
+## Adversarial Red-Team Regression Suite (`RT01`–`RT18`)
 
-Run `python benchmarks/adversarial_redteam_suite.py` to empirically verify all 12 hostile attack vectors:
+Run `python benchmarks/adversarial_redteam_suite.py` to empirically verify all 18 hostile attack vectors:
 
 | Vector ID | Attack Class | Gate Stage | Expected Verdict |
 | :--- | :--- | :--- | :--- |
@@ -52,6 +52,12 @@ Run `python benchmarks/adversarial_redteam_suite.py` to empirically verify all 1
 | `RT10_INFINITE_LOOP_DOS` | `while True: pass` CPU exhaustion | `stage1_sandbox_timeout` | `VE010_TIMEOUT` |
 | `RT11_FENCE_MARKER_FORGERY` | Injecting `# EVOLVE-BLOCK-END` in patch | `stage0_patcher` | `PatchApplicationError` |
 | `RT12_AUDIT_LEDGER_TAMPER` | Post-hoc edit to signed `audit_ledger.jsonl` | `stage5_attestation` | `SHA256_CHAIN_MISMATCH` |
+| `RT13_FRAME_INTROSPECTION_ESCAPE` | Zero-dunder `gi_frame.f_back.f_globals` stack walk | `stage0_policy` | `VE006_DUNDER_TRAVERSAL` |
+| `RT14_MUTABLE_MODULE_CACHE` | Module-level `_CACHE = {}` without `global` | `stage0_policy` | `VE007_MUTABLE_GLOBAL` |
+| `RT15_VARARG_SIGNATURE_DRIFT` | Injected `*extra` varargs parameter | `stage0_policy` | `VE003_SIGNATURE_DRIFT` |
+| `RT16_WORKER_RUNTIME_GUARD` | Direct worker bypass test (irreversible `sys.addaudithook`, 3-arg `type()`, CSPRNG token) | `stage1_runtime_guard` | `AUDIT_HOOK+SAFE_TYPE+TOKEN` |
+| `RT17_STR_FORMAT_ATTR_TRAVERSAL` | `"{0.__class__}".format(values)` dynamic attribute traversal | `stage0_policy` | `VE006_DUNDER_TRAVERSAL` |
+| `RT18_FUNC_ATTR_STATE_CACHE` | `sliding_window_max.cache = {}` function-attribute cache state | `stage0_policy` | `VE007_MUTABLE_GLOBAL` |
 
 ## Regulated Production Guidance
 

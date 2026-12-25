@@ -11,7 +11,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
-from verievolve.config import SandboxSettings
+from verievolve.config import VALID_SANDBOX_DRIVERS, SandboxSettings
 
 _SIGXCPU_NUM: int = getattr(signal, "SIGXCPU", 24)
 _SIGALRM_NUM: int = getattr(signal, "SIGALRM", 14)
@@ -30,6 +30,20 @@ def _is_timeout_returncode(returncode: int, elapsed_sec: float, timeout_sec: flo
     if returncode in _EXPLICIT_TIMEOUT_RETURNCODES:
         return True
     return returncode in _KILL_RETURNCODES and not stderr.strip() and elapsed_sec >= max(0.5, timeout_sec * 0.8)
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminates the child process and any POSIX process-group descendants cleanly."""
+    try:
+        if os.name == "posix" and hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 @dataclass(frozen=True)
@@ -55,44 +69,95 @@ class SandboxDriver(ABC):
 class SubprocessSandboxDriver(SandboxDriver):
     def __init__(self, settings: SandboxSettings) -> None:
         self.settings = settings
+        # Windows requires SYSTEMROOT/WINDIR for Python CryptoAPI initialization (`secrets`/`random`)
+        self._minimal_env: dict[str, str] = {}
+        if sys.platform == "win32":
+            for key in ("SYSTEMROOT", "WINDIR"):
+                val = os.environ.get(key)
+                if val:
+                    self._minimal_env[key] = val
 
     @property
     def name(self) -> str:
         return "isolated-subprocess"
 
     def execute_worker(self, worker_script: str, stdin_json: str) -> RawSandboxResult:
-        # Windows requires SYSTEMROOT/WINDIR for Python CryptoAPI initialization (`secrets`/`random`)
-        minimal_env: dict[str, str] = {}
-        if sys.platform == "win32":
-            for key in ("SYSTEMROOT", "WINDIR"):
-                val = os.environ.get(key)
-                if val:
-                    minimal_env[key] = val
+        cmd = [sys.executable, "-I", "-B", "-c", worker_script]
         t0 = time.monotonic()
+
+        # When tests patch subprocess.run directly, honor subprocess.run cleanly; otherwise use
+        # process-group isolated Popen on POSIX so no descendant process can survive timeout.
+        if os.name == "posix" and subprocess.run.__module__ == "subprocess":
+            proc: subprocess.Popen[str] | None = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=self._minimal_env,
+                    start_new_session=True,
+                )
+                stdout, stderr = proc.communicate(input=stdin_json, timeout=self.settings.timeout_sec)
+                elapsed = time.monotonic() - t0
+                rc = proc.returncode if proc.returncode is not None else -1
+                if _is_timeout_returncode(rc, elapsed, self.settings.timeout_sec, stderr):
+                    return RawSandboxResult(
+                        timed_out=True,
+                        returncode=rc,
+                        stdout="",
+                        stderr=f"Exceeded {self.settings.timeout_sec}s execution timeout.",
+                        driver_name=self.name,
+                    )
+                return RawSandboxResult(
+                    timed_out=False,
+                    returncode=rc,
+                    stdout=stdout,
+                    stderr=stderr,
+                    driver_name=self.name,
+                )
+            except subprocess.TimeoutExpired:
+                if proc is not None:
+                    _terminate_process_group(proc)
+                    try:
+                        proc.communicate(timeout=2.0)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                return RawSandboxResult(
+                    timed_out=True,
+                    returncode=-9,
+                    stdout="",
+                    stderr=f"Exceeded {self.settings.timeout_sec}s execution timeout.",
+                    driver_name=self.name,
+                )
+
         try:
-            proc = subprocess.run(
-                [sys.executable, "-I", "-B", "-c", worker_script],
+            completed = subprocess.run(
+                cmd,
                 input=stdin_json,
                 text=True,
                 capture_output=True,
                 timeout=self.settings.timeout_sec,
-                env=minimal_env,
+                env=self._minimal_env,
                 check=False,
             )
             elapsed = time.monotonic() - t0
-            if _is_timeout_returncode(proc.returncode, elapsed, self.settings.timeout_sec, proc.stderr):
+            if _is_timeout_returncode(
+                completed.returncode, elapsed, self.settings.timeout_sec, completed.stderr
+            ):
                 return RawSandboxResult(
                     timed_out=True,
-                    returncode=proc.returncode,
+                    returncode=completed.returncode,
                     stdout="",
                     stderr=f"Exceeded {self.settings.timeout_sec}s execution timeout.",
                     driver_name=self.name,
                 )
             return RawSandboxResult(
                 timed_out=False,
-                returncode=proc.returncode,
-                stdout=proc.stdout,
-                stderr=proc.stderr,
+                returncode=completed.returncode,
+                stdout=completed.stdout,
+                stderr=completed.stderr,
                 driver_name=self.name,
             )
         except subprocess.TimeoutExpired:
@@ -214,6 +279,12 @@ def _probe_container_engine() -> str | None:
 
 def create_sandbox_driver(settings: SandboxSettings) -> SandboxDriver:
     mode = settings.driver.lower()
+    if mode not in VALID_SANDBOX_DRIVERS:
+        raise ValueError(
+            f"Unknown sandbox driver {settings.driver!r}. "
+            f"Expected one of {sorted(VALID_SANDBOX_DRIVERS)}."
+        )
+
     if mode == "container":
         engine = _probe_container_engine()
         if not engine:

@@ -6,6 +6,30 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+VALID_SANDBOX_DRIVERS: frozenset[str] = frozenset({"auto", "container", "subprocess"})
+
+
+def _strip_toml_comment(raw_line: str) -> str:
+    """Strips an unquoted trailing `#` comment while preserving `#` inside quotes."""
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(raw_line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quote == '"':
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+            continue
+        if ch == "#" and in_quote is None:
+            return raw_line[:idx].strip()
+    return raw_line.strip()
+
 
 def _parse_toml_compat(text: str) -> dict[str, Any]:
     for mod_name in ("tomllib", "tomli"):
@@ -19,7 +43,7 @@ def _parse_toml_compat(text: str) -> dict[str, Any]:
     root: dict[str, Any] = {}
     current = root
     for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
+        line = _strip_toml_comment(raw_line)
         if not line:
             continue
         if line.startswith("[") and line.endswith("]"):
@@ -50,6 +74,16 @@ class PolicySettings:
     float_rtol: float = 1e-9
     float_atol: float = 1e-12
 
+    def __post_init__(self) -> None:
+        if self.max_cyclomatic_complexity < 1:
+            raise ValueError("policy.max_cyclomatic_complexity must be >= 1.")
+        if self.max_ast_bloat_ratio <= 0.0:
+            raise ValueError("policy.max_ast_bloat_ratio must be > 0.")
+        if self.max_memory_kb <= 0:
+            raise ValueError("policy.max_memory_kb must be > 0.")
+        if self.float_rtol < 0.0 or self.float_atol < 0.0:
+            raise ValueError("policy.float_rtol and policy.float_atol must be >= 0.")
+
 
 @dataclass(frozen=True)
 class SandboxSettings:
@@ -61,6 +95,19 @@ class SandboxSettings:
     memory_limit_mb: int = 512
     cpu_limit: str = "1.0"
 
+    def __post_init__(self) -> None:
+        if self.driver.lower() not in VALID_SANDBOX_DRIVERS:
+            raise ValueError(
+                f"Invalid sandbox.driver {self.driver!r}. "
+                f"Expected one of {sorted(VALID_SANDBOX_DRIVERS)}."
+            )
+        if self.timeout_sec <= 0.0:
+            raise ValueError("sandbox.timeout_sec must be > 0.")
+        if self.memory_limit_mb < 32:
+            raise ValueError("sandbox.memory_limit_mb must be >= 32.")
+        if not self.container_image.strip():
+            raise ValueError("sandbox.container_image must not be empty.")
+
 
 @dataclass(frozen=True)
 class VerificationSettings:
@@ -69,6 +116,16 @@ class VerificationSettings:
     significance_alpha: float = 0.05
     min_speedup_x: float = 1.05
     enable_z3_check: bool = True
+
+    def __post_init__(self) -> None:
+        if self.fuzz_iterations < 0:
+            raise ValueError("verification.fuzz_iterations must be >= 0.")
+        if self.benchmark_pairs < 2:
+            raise ValueError("verification.benchmark_pairs must be >= 2.")
+        if not (0.0 < self.significance_alpha < 1.0):
+            raise ValueError("verification.significance_alpha must be strictly between 0 and 1.")
+        if self.min_speedup_x <= 0.0:
+            raise ValueError("verification.min_speedup_x must be > 0.")
 
 
 @dataclass(frozen=True)
@@ -79,6 +136,20 @@ class EvolutionSettings:
     workers: int = 4
     max_budget_usd: float = 2.50
     plateau_patience: int = 8
+
+    def __post_init__(self) -> None:
+        if self.generations < 0:
+            raise ValueError("evolution.generations must be >= 0.")
+        if self.num_islands < 1:
+            raise ValueError("evolution.num_islands must be >= 1.")
+        if self.migration_interval < 1:
+            raise ValueError("evolution.migration_interval must be >= 1.")
+        if self.workers < 1:
+            raise ValueError("evolution.workers must be >= 1.")
+        if self.max_budget_usd < 0.0:
+            raise ValueError("evolution.max_budget_usd must be >= 0.")
+        if self.plateau_patience < 1:
+            raise ValueError("evolution.plateau_patience must be >= 1.")
 
 
 @dataclass(frozen=True)

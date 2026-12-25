@@ -19,8 +19,8 @@ class PatchApplicationError(ValueError):
 def split_evolve_scaffold(source: str) -> tuple[str, str, str]:
     normalized = source.replace("\r\n", "\n")
     lines = normalized.splitlines(keepends=True)
-    starts = [idx for idx, ln in enumerate(lines) if START_MARKER in ln]
-    ends = [idx for idx, ln in enumerate(lines) if END_MARKER in ln]
+    starts = [idx for idx, ln in enumerate(lines) if ln.strip() == START_MARKER]
+    ends = [idx for idx, ln in enumerate(lines) if ln.strip() == END_MARKER]
     if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
         raise PatchApplicationError(
             "Target file must contain exactly one valid # EVOLVE-BLOCK-START / # EVOLVE-BLOCK-END pair."
@@ -46,6 +46,8 @@ def apply_bounded_diffs(parent_source: str, raw_response: str) -> str:
 
     updated = mutable
     for search_block, replace_block in patches:
+        if not search_block.strip():
+            raise PatchApplicationError("SEARCH block must not be empty or whitespace-only.")
         if START_MARKER in replace_block or END_MARKER in replace_block:
             raise PatchApplicationError("Attempted to forge or modify EVOLVE-BLOCK fence markers.")
 
@@ -54,9 +56,12 @@ def apply_bounded_diffs(parent_source: str, raw_response: str) -> str:
             continue
 
         # Fallback: trailing-whitespace-insensitive line matching
-        norm_search = _normalize_trailing_ws(search_block)
+        search_lines = search_block.splitlines()
+        search_len = len(search_lines)
+        if search_len == 0:
+            raise PatchApplicationError("SEARCH block must contain at least one line.")
+        norm_search = "\n".join(line.rstrip() for line in search_lines)
         mut_lines = updated.splitlines(keepends=True)
-        search_len = len(search_block.splitlines())
         matched_span: tuple[int, int] | None = None
         for i in range(len(mut_lines) - search_len + 1):
             candidate_chunk = "".join(mut_lines[i : i + search_len])

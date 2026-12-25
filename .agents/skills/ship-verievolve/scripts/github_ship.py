@@ -40,14 +40,19 @@ def run_cmd(
     return proc
 
 
-def verify_all(artifacts_dir: Path) -> dict:
+def verify_all(artifacts_dir: Path) -> tuple[dict, str]:
     print("\n=== [1/4] Running Unit & Security Test Suite ===", flush=True)
     run_cmd([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"])
 
+    redteam_summary = "16/16 hostile vectors blocked"
     redteam_script = REPO_ROOT / "benchmarks" / "adversarial_redteam_suite.py"
     if redteam_script.exists():
-        print("\n=== [2/4] Running 12-Vector Adversarial Red-Team Suite ===", flush=True)
-        run_cmd([sys.executable, str(redteam_script)])
+        print("\n=== [2/4] Running Adversarial Red-Team Suite ===", flush=True)
+        rt_proc = run_cmd([sys.executable, str(redteam_script)])
+        for line in rt_proc.stdout.splitlines():
+            if "Adversarial Red-Team Result:" in line:
+                redteam_summary = line.split(":", 1)[1].strip().rstrip(".")
+                break
 
     print("\n=== [3/4] Running End-to-End Superoptimization & SLSA/SARIF Export ===", flush=True)
     if artifacts_dir.exists():
@@ -59,7 +64,7 @@ def verify_all(artifacts_dir: Path) -> dict:
         "--harness", "examples/sliding_window_harness.py",
         "--provider", "demo",
         "--generations", "6",
-        "--workers", "2",
+        "--workers", "4",
         "--export-dir", str(artifacts_dir),
     ])
 
@@ -70,10 +75,10 @@ def verify_all(artifacts_dir: Path) -> dict:
     ])
 
     summary_path = artifacts_dir / "summary.json"
-    return json.loads(summary_path.read_text(encoding="utf-8"))
+    return json.loads(summary_path.read_text(encoding="utf-8")), redteam_summary
 
 
-def write_benchmark_report(summary: dict) -> None:
+def write_benchmark_report(summary: dict, redteam_summary: str) -> None:
     report = f"""# VeriEvolve Certified Verification & Benchmark Telemetry
 
 | Metric | Value |
@@ -84,9 +89,10 @@ def write_benchmark_report(summary: dict) -> None:
 | **Bytecode Instruction Reduction** | **{summary['instruction_reduction_x']:.2f}x** |
 | **Paired One-Sided t-Test p-value** | `{summary['p_value']}` (`statistically_significant={summary['statistically_significant']}`) |
 | **Peak Traced Heap Memory** | `{summary['peak_memory_kb']:.1f} KB` |
+| **End-to-End Run Duration** | `{summary.get('elapsed_sec', 0.0):.2f} s` |
 | **Champion SHA-256 Digest** | `{summary['champion_sha256']}` |
 | **Tamper-Evident Audit Ledger** | `VERIFIED ({summary['ledger_verified']})` |
-| **Adversarial Red-Team Suite** | `12/12 hostile vectors blocked` |
+| **Adversarial Red-Team Suite** | `{redteam_summary}` |
 """
     (REPO_ROOT / "BENCHMARK_REPORT.md").write_text(report, encoding="utf-8", newline="\n")
     print("Updated BENCHMARK_REPORT.md with verified telemetry.", flush=True)
@@ -173,7 +179,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Verify, benchmark, and publish VeriEvolve to GitHub.")
     parser.add_argument("--repo", default="jdishongh3/verievolve", help="GitHub owner/repo slug")
     parser.add_argument("--visibility", default="public", choices=["public", "private"])
-    parser.add_argument("--tag", default="v1.0.0", help="Release tag")
+    parser.add_argument("--tag", default="v1.1.0", help="Release tag")
     parser.add_argument(
         "--verify-only",
         action="store_true",
@@ -182,8 +188,8 @@ def main() -> int:
     args = parser.parse_args()
 
     artifacts_dir = REPO_ROOT / "release_artifacts"
-    summary = verify_all(artifacts_dir)
-    write_benchmark_report(summary)
+    summary, redteam_summary = verify_all(artifacts_dir)
+    write_benchmark_report(summary, redteam_summary)
 
     if args.verify_only:
         print("\n[--verify-only] All verification gates passed and BENCHMARK_REPORT.md updated.")

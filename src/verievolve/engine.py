@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from verievolve.archive import CandidateRecord, LineageArchive
+from verievolve.archive import CandidateRecord, LineageArchive, sha256_text
 from verievolve.attestation import (
     AuditLedger,
     export_sarif_report,
@@ -25,7 +27,7 @@ from verievolve.providers import (
     build_mutation_prompt,
     create_default_provider,
 )
-from verievolve.verifier import VerificationCascade
+from verievolve.verifier import EvalOutcome, VerificationCascade
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,8 @@ class EvolutionSummary:
     champion: CandidateRecord
     ledger_verified: bool
     artifact_dir: Path
+    elapsed_sec: float = 0.0
+    cache_hits: int = 0
 
 
 class EvolutionEngine:
@@ -73,6 +77,20 @@ class EvolutionEngine:
             num_islands=config.evolution.num_islands,
         )
         self.ledger = AuditLedger(self.export_dir / "audit_ledger.jsonl")
+        self._eval_cache: dict[str, EvalOutcome] = {}
+        self._eval_cache_lock = threading.Lock()
+
+    def _evaluate_cached(self, candidate_src: str) -> tuple[EvalOutcome, bool]:
+        digest = sha256_text(candidate_src)
+        with self._eval_cache_lock:
+            cached = self._eval_cache.get(digest)
+        if cached is not None:
+            return cached, True
+
+        outcome = self.cascade.evaluate(candidate_src)
+        with self._eval_cache_lock:
+            self._eval_cache[digest] = outcome
+        return outcome, False
 
     def _propose_and_verify_single(
         self,
@@ -82,12 +100,12 @@ class EvolutionEngine:
         recent_rejections: list[str],
     ) -> dict[str, Any]:
         if isinstance(self.provider, DeterministicDemoProvider):
-            grid = self.archive.islands[island_id]
-            if step_id == 6 and len(grid) > 1:
-                parent = next((c for c in grid.values() if "max(values[i" in c.source), seed_rec)
+            all_elites = self.archive.snapshot_all_elites()
+            if step_id % len(DeterministicDemoProvider.PATCHES) == 0 and len(all_elites) > 1:
+                parent = next((c for c in all_elites if "max(values[i" in c.source), seed_rec)
             else:
                 parent = seed_rec
-            inspirations = [c for c in grid.values() if c.candidate_id != parent.candidate_id][:2]
+            inspirations = [c for c in all_elites if c.candidate_id != parent.candidate_id][:2]
         else:
             parent, inspirations = self.archive.sample_parent_and_inspirations(island_id)
 
@@ -98,7 +116,20 @@ class EvolutionEngine:
             allowed_imports=self.config.policy.allowed_imports,
             recent_rejections=recent_rejections,
         )
-        proposal = self.provider.propose(prompt, step_id)
+        try:
+            proposal = self.provider.propose(prompt, step_id)
+        except Exception as exc:  # noqa: BLE001 — isolate arbitrary third-party SDK/provider failures
+            return {
+                "step_id": step_id,
+                "island_id": island_id,
+                "parent_id": parent.candidate_id,
+                "proposal": None,
+                "provider_error": str(exc),
+                "patch_error": None,
+                "candidate_src": None,
+                "outcome": None,
+                "cache_hit": False,
+            }
 
         try:
             candidate_src = apply_bounded_diffs(parent.source, proposal.raw_diff)
@@ -108,20 +139,24 @@ class EvolutionEngine:
                 "island_id": island_id,
                 "parent_id": parent.candidate_id,
                 "proposal": proposal,
+                "provider_error": None,
                 "patch_error": str(exc),
                 "candidate_src": None,
                 "outcome": None,
+                "cache_hit": False,
             }
 
-        outcome = self.cascade.evaluate(candidate_src)
+        outcome, cache_hit = self._evaluate_cached(candidate_src)
         return {
             "step_id": step_id,
             "island_id": island_id,
             "parent_id": parent.candidate_id,
             "proposal": proposal,
+            "provider_error": None,
             "patch_error": None,
             "candidate_src": candidate_src,
             "outcome": outcome,
+            "cache_hit": cache_hit,
         }
 
     def run(self, verbose: bool = True) -> EvolutionSummary:
@@ -131,6 +166,7 @@ class EvolutionEngine:
             self.archive.close()
 
     def _run_impl(self, verbose: bool = True) -> EvolutionSummary:
+        t_start = time.perf_counter()
         seed_outcome = self.cascade.evaluate(self.target_source)
         if not seed_outcome.ok:
             raise RuntimeError(
@@ -138,6 +174,9 @@ class EvolutionEngine:
             )
 
         seed_rec = self.archive.register_seed(self.target_source, seed_outcome)
+        with self._eval_cache_lock:
+            self._eval_cache[seed_rec.source_sha256] = seed_outcome
+
         self.ledger.record_event(
             "SEED_REGISTERED",
             {
@@ -158,49 +197,88 @@ class EvolutionEngine:
             )
 
         total_gens = self.config.evolution.generations
-        batch_size = max(1, min(self.config.evolution.workers, max(1, total_gens)))
+        max_workers = max(1, min(self.config.evolution.workers, max(1, total_gens)))
         spent_usd = 0.0
         verified_count = 0
+        cache_hits = 0
         rejected_events: list[dict[str, Any]] = []
         recent_rejections: list[str] = []
         stagnant_steps = 0
         best_fitness = seed_rec.fitness
+        is_demo = isinstance(self.provider, DeterministicDemoProvider)
+        demo_cycle = len(DeterministicDemoProvider.PATCHES)
 
         step_cursor = 1
-        with ThreadPoolExecutor(max_workers=batch_size) as pool:
-            while step_cursor <= total_gens:
-                if spent_usd >= self.config.evolution.max_budget_usd:
-                    if verbose:
+        completed_steps: set[int] = set()
+        in_flight: dict[Future[dict[str, Any]], int] = {}
+
+        def _can_submit_next() -> bool:
+            if step_cursor > total_gens:
+                return False
+            if spent_usd >= self.config.evolution.max_budget_usd:
+                return False
+            if stagnant_steps >= self.config.evolution.plateau_patience:
+                return False
+            # Demo step 6 mutates step 3's intermediate elite; wait until step 3 completes.
+            return not (
+                is_demo
+                and step_cursor % demo_cycle == 0
+                and (step_cursor - 3) not in completed_steps
+            )
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            while step_cursor <= total_gens or in_flight:
+                while len(in_flight) < max_workers and _can_submit_next():
+                    s_id = step_cursor
+                    step_cursor += 1
+                    isl = s_id % self.config.evolution.num_islands
+                    fut = pool.submit(
+                        self._propose_and_verify_single,
+                        s_id,
+                        isl,
+                        seed_rec,
+                        list(recent_rejections),
+                    )
+                    in_flight[fut] = s_id
+
+                if not in_flight:
+                    if verbose and spent_usd >= self.config.evolution.max_budget_usd:
                         print(f"[Circuit Breaker] Reached USD budget cap (${spent_usd:.4f}).")
-                    break
-                if stagnant_steps >= self.config.evolution.plateau_patience:
-                    if verbose:
+                    elif verbose and stagnant_steps >= self.config.evolution.plateau_patience:
                         print(f"[Circuit Breaker] Plateau patience ({stagnant_steps}) reached.")
                     break
 
-                wave_end = min(step_cursor + batch_size - 1, total_gens)
-                futures = []
-                snap_rejections = list(recent_rejections)
-                for s_id in range(step_cursor, wave_end + 1):
-                    isl = s_id % self.config.evolution.num_islands
-                    futures.append(
-                        pool.submit(
-                            self._propose_and_verify_single,
-                            s_id,
-                            isl,
-                            seed_rec,
-                            snap_rejections,
-                        )
-                    )
+                done_futs, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                done_results = [f.result() for f in done_futs]
+                for f in done_futs:
+                    del in_flight[f]
+                done_results.sort(key=lambda r: r["step_id"])
 
-                wave_results = [f.result() for f in as_completed(futures)]
-                wave_results.sort(key=lambda r: r["step_id"])
-
-                for res in wave_results:
+                for res in done_results:
                     s_id = res["step_id"]
                     isl = res["island_id"]
+                    completed_steps.add(s_id)
+
+                    if res["provider_error"]:
+                        rej = {
+                            "generation": s_id,
+                            "stage": "provider_request",
+                            "rule_id": "VE_PROVIDER_ERROR",
+                            "reason": res["provider_error"],
+                            "model_id": "provider",
+                        }
+                        rejected_events.append(rej)
+                        recent_rejections.append(f"ProviderError: {res['provider_error']}")
+                        self.ledger.record_event("PROVIDER_ERROR", rej)
+                        stagnant_steps += 1
+                        if verbose:
+                            print(f"[Gen {s_id}] PROVIDER ERROR: {res['provider_error']}")
+                        continue
+
                     prop = res["proposal"]
                     spent_usd += prop.estimated_cost_usd
+                    if res["cache_hit"]:
+                        cache_hits += 1
 
                     if res["patch_error"]:
                         rej = {
@@ -226,6 +304,7 @@ class EvolutionEngine:
                             "rule_id": outcome.rule_id,
                             "reason": outcome.reason,
                             "model_id": prop.model_id,
+                            "cache_hit": res["cache_hit"],
                         }
                         rejected_events.append(rej)
                         recent_rejections.append(f"{outcome.rule_id}: {outcome.reason}")
@@ -261,6 +340,7 @@ class EvolutionEngine:
                             "peak_memory_kb": rec.peak_memory_kb,
                             "niche": list(rec.niche),
                             "promoted_elite": is_elite,
+                            "cache_hit": res["cache_hit"],
                         },
                     )
                     if rec.fitness > best_fitness:
@@ -272,8 +352,9 @@ class EvolutionEngine:
                     if verbose:
                         badge = "NEW ELITE" if is_elite else "verified"
                         sig_tag = "SIG" if rec.statistically_significant else "ns"
+                        cache_tag = " [cached]" if res["cache_hit"] else ""
                         print(
-                            f"[Gen {s_id} | {prop.model_id}] {badge} niche={rec.niche} | "
+                            f"[Gen {s_id} | {prop.model_id}] {badge}{cache_tag} niche={rec.niche} | "
                             f"speedup={rec.speedup_x:.2f}x (p={rec.p_value:.4g}, {sig_tag}) | "
                             f"inst={rec.candidate_instructions:,} ({rec.instruction_reduction_x:.2f}x) | "
                             f"mem={rec.peak_memory_kb:.1f} KB"
@@ -282,10 +363,10 @@ class EvolutionEngine:
                     if s_id % self.config.evolution.migration_interval == 0:
                         self.archive.migrate_ring()
 
-                step_cursor = wave_end + 1
-
         champ = self.archive.champion()
         pareto = self.archive.pareto_frontier()
+        elapsed_sec = round(time.perf_counter() - t_start, 4)
+
         last_evt = self.ledger.record_event(
             "RUN_COMPLETED",
             {
@@ -295,6 +376,8 @@ class EvolutionEngine:
                 "p_value": champ.p_value,
                 "verified_count": verified_count,
                 "rejected_count": len(rejected_events),
+                "cache_hits": cache_hits,
+                "elapsed_sec": elapsed_sec,
                 "total_cost_usd": round(spent_usd, 6),
             },
         )
@@ -333,6 +416,8 @@ class EvolutionEngine:
             "peak_memory_kb": champ.peak_memory_kb,
             "verified_count": verified_count,
             "rejected_count": len(rejected_events),
+            "cache_hits": cache_hits,
+            "elapsed_sec": elapsed_sec,
             "total_cost_usd": round(spent_usd, 6),
             "ledger_verified": ledger_ok,
             "pareto_frontier_ids": [c.candidate_id for c in pareto],
@@ -352,4 +437,6 @@ class EvolutionEngine:
             champion=champ,
             ledger_verified=ledger_ok,
             artifact_dir=self.export_dir,
+            elapsed_sec=elapsed_sec,
+            cache_hits=cache_hits,
         )

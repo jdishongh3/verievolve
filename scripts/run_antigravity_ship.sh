@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_SLUG="${1:-jdishongh3/verievolve}"
 VISIBILITY="${2:-public}"
-TAG="${3:-v1.0.0}"
+TAG="${3:-v1.1.0}"
 
 cd "$(dirname "$0")/.."
 echo "=== VeriEvolve x Google Antigravity Autonomous Ship Launcher ==="

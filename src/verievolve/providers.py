@@ -3,13 +3,22 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import random
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar, TypeVar
 
 from verievolve.archive import CandidateRecord
 from verievolve.patcher import split_evolve_scaffold
+
+_T = TypeVar("_T")
+
+_RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
 
 SYSTEM_PROMPT = (
     "You are VeriEvolve, an enterprise algorithmic superoptimizer. "
@@ -19,6 +28,10 @@ SYSTEM_PROMPT = (
 )
 
 
+class ProviderError(RuntimeError):
+    """Raised when an LLM mutation provider fails after retries or returns an invalid payload."""
+
+
 @dataclass(frozen=True)
 class MutationProposal:
     model_id: str
@@ -26,6 +39,48 @@ class MutationProposal:
     prompt_tokens: int
     completion_tokens: int
     estimated_cost_usd: float
+
+
+def _validate_http_base_url(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"Invalid provider base_url {url!r}: only http:// and https:// endpoints with a host are permitted."
+        )
+    return cleaned
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _RETRYABLE_HTTP_CODES
+    if isinstance(exc, (urllib.error.URLError, TimeoutError)):
+        return True
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    return isinstance(status, int) and status in _RETRYABLE_HTTP_CODES
+
+
+def _retry_call(
+    fn: Callable[[], _T],
+    *,
+    max_retries: int = 3,
+    base_delay_sec: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> _T:
+    """Executes `fn` with bounded exponential backoff + jitter on transient HTTP/network failures."""
+    last_exc: Exception | None = None
+    attempts = max(1, max_retries + 1)
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= attempts - 1 or not _is_transient_error(exc):
+                raise ProviderError(f"Mutation provider request failed: {exc}") from exc
+            jitter = random.uniform(0.0, base_delay_sec * 0.25)
+            delay = min(15.0, base_delay_sec * (2**attempt) + jitter)
+            sleep_fn(delay)
+    raise ProviderError(f"Mutation provider exhausted retries: {last_exc}")
 
 
 def build_mutation_prompt(
@@ -73,35 +128,42 @@ class MutationProvider(ABC):
 class GeminiMutationProvider(MutationProvider):
     def __init__(
         self,
-        flash_model: str = "gemini-2.5-flash",
-        pro_model: str = "gemini-2.5-pro",
+        flash_model: str | None = None,
+        pro_model: str | None = None,
+        max_retries: int = 3,
     ) -> None:
         genai = importlib.import_module("google.genai")
         self._client = genai.Client()
         self._types = genai.types
-        self.flash_model = flash_model
-        self.pro_model = pro_model
+        self.flash_model = flash_model or os.environ.get("GEMINI_FLASH_MODEL", "gemini-2.5-flash")
+        self.pro_model = pro_model or os.environ.get("GEMINI_PRO_MODEL", "gemini-2.5-pro")
+        self.max_retries = max(0, max_retries)
 
     def propose(self, prompt: str, step: int) -> MutationProposal:
         use_pro = (step % 5 == 0)
         model_id = self.pro_model if use_pro else self.flash_model
         temp = 0.35 if use_pro else 0.75
-        resp = self._client.models.generate_content(
-            model=model_id,
-            contents=prompt,
-            config=self._types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                temperature=temp,
-            ),
-        )
+
+        def _invoke() -> Any:
+            return self._client.models.generate_content(
+                model=model_id,
+                contents=prompt,
+                config=self._types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    temperature=temp,
+                ),
+            )
+
+        resp = _retry_call(_invoke, max_retries=self.max_retries)
         usage = getattr(resp, "usage_metadata", None)
+        raw_text = resp.text or ""
         p_tok = int(getattr(usage, "prompt_token_count", 0) or max(1, len(prompt) // 4))
-        c_tok = int(getattr(usage, "candidates_token_count", 0) or max(1, len(resp.text or "") // 4))
+        c_tok = int(getattr(usage, "candidates_token_count", 0) or max(1, len(raw_text) // 4))
         rate_in, rate_out = (1.25e-6, 10.0e-6) if use_pro else (0.30e-6, 2.50e-6)
         cost = p_tok * rate_in + c_tok * rate_out
         return MutationProposal(
             model_id=model_id,
-            raw_diff=resp.text or "",
+            raw_diff=raw_text,
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
             estimated_cost_usd=round(cost, 6),
@@ -115,11 +177,16 @@ class OpenAICompatibleProvider(MutationProvider):
         self,
         base_url: str | None = None,
         api_key: str | None = None,
-        model_id: str = "gpt-4.1-mini",
+        model_id: str | None = None,
+        timeout_sec: float = 60.0,
+        max_retries: int = 3,
     ) -> None:
-        self.base_url = (base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
+        raw_url = base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        self.base_url = _validate_http_base_url(raw_url)
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "local-vpc")
-        self.model_id = model_id
+        self.model_id = model_id or os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
+        self.timeout_sec = max(1.0, timeout_sec)
+        self.max_retries = max(0, max_retries)
 
     def propose(self, prompt: str, step: int) -> MutationProposal:
         body = json.dumps({
@@ -139,12 +206,22 @@ class OpenAICompatibleProvider(MutationProvider):
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        text = data["choices"][0]["message"]["content"]
-        usage = data.get("usage", {})
-        p_tok = int(usage.get("prompt_tokens", len(prompt) // 4))
-        c_tok = int(usage.get("completion_tokens", len(text) // 4))
+
+        def _invoke() -> dict[str, Any]:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ProviderError("OpenAI-compatible endpoint returned non-object JSON.")
+                return parsed
+
+        data = _retry_call(_invoke, max_retries=self.max_retries)
+        try:
+            text = str(data["choices"][0]["message"]["content"])
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ProviderError(f"Malformed OpenAI-compatible response payload: {exc}") from exc
+        usage = data.get("usage", {}) if isinstance(data.get("usage"), dict) else {}
+        p_tok = int(usage.get("prompt_tokens", max(1, len(prompt) // 4)))
+        c_tok = int(usage.get("completion_tokens", max(1, len(text) // 4)))
         cost = p_tok * 0.40e-6 + c_tok * 1.60e-6
         return MutationProposal(
             model_id=self.model_id,

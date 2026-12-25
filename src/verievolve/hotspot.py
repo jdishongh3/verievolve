@@ -8,6 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+_LOOP_NODES = (
+    ast.For, ast.AsyncFor, ast.While,
+    ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
+)
+_SKIP_DIRS: frozenset[str] = frozenset({"tests", "venv", ".venv", "build", "dist", "__pycache__"})
+
 
 @dataclass(frozen=True)
 class HotspotCandidate:
@@ -20,27 +26,38 @@ class HotspotCandidate:
     cumulative_sec: float = 0.0
 
 
-def _loop_depth(node: ast.AST, depth: int = 0) -> int:
-    is_loop = isinstance(
-        node, (ast.For, ast.While, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-    )
-    cur = depth + (1 if is_loop else 0)
-    return max((_loop_depth(c, cur) for c in ast.iter_child_nodes(node)), default=cur)
+def _analyze_function_ast(fn_node: ast.AST) -> tuple[int, int]:
+    """Single-pass iterative AST traversal returning `(max_loop_depth, ast_node_count)`."""
+    max_depth = 0
+    node_count = 0
+    stack: list[tuple[ast.AST, int]] = [(fn_node, 0)]
+    while stack:
+        node, depth = stack.pop()
+        node_count += 1
+        nxt = depth + (1 if isinstance(node, _LOOP_NODES) else 0)
+        max_depth = max(max_depth, nxt)
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, nxt))
+    return max_depth, node_count
 
 
-def scan_repository_hotspots(root_dir: str | Path, min_loop_depth: int = 2) -> list[HotspotCandidate]:
+def scan_repository_hotspots(
+    root_dir: str | Path,
+    min_loop_depth: int = 2,
+    skip_fenced: bool = False,
+) -> list[HotspotCandidate]:
     """Statically discovers top-level Python functions with nested loops suitable for superoptimization."""
     root = Path(root_dir)
+    py_files = [root] if root.is_file() and root.suffix == ".py" else sorted(root.rglob("*.py"))
     found: list[HotspotCandidate] = []
-    for py_file in sorted(root.rglob("*.py")):
-        rel_parts = py_file.relative_to(root).parts
-        if any(
-            part.startswith(".")
-            or part in ("tests", "venv", ".venv", "build", "dist", "__pycache__")
-            for part in rel_parts
-        ):
-            continue
+    for py_file in py_files:
+        if root.is_dir():
+            rel_parts = py_file.relative_to(root).parts
+            if any(part.startswith(".") or part in _SKIP_DIRS for part in rel_parts):
+                continue
         source = py_file.read_text(encoding="utf-8", errors="ignore")
+        if skip_fenced and "# EVOLVE-BLOCK-START" in source:
+            continue
         try:
             tree = ast.parse(source)
         except SyntaxError:
@@ -48,7 +65,7 @@ def scan_repository_hotspots(root_dir: str | Path, min_loop_depth: int = 2) -> l
         for node in tree.body:
             if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
                 continue
-            depth = _loop_depth(node)
+            depth, node_count = _analyze_function_ast(node)
             if depth >= min_loop_depth and node.end_lineno is not None:
                 found.append(
                     HotspotCandidate(
@@ -57,7 +74,7 @@ def scan_repository_hotspots(root_dir: str | Path, min_loop_depth: int = 2) -> l
                         start_line=node.lineno,
                         end_line=node.end_lineno,
                         loop_depth=depth,
-                        ast_nodes=sum(1 for _ in ast.walk(node)),
+                        ast_nodes=node_count,
                     )
                 )
     found.sort(key=lambda h: (h.loop_depth, h.ast_nodes), reverse=True)
@@ -100,11 +117,10 @@ def profile_callable_hotspots(
         entrypoint_fn(*args, **kwargs)
     finally:
         prof.disable()
-    stats = pstats.Stats(prof)
-    raw_stats: dict[Any, Any] = getattr(stats, "stats", {})
+    stats: Any = pstats.Stats(prof)
     ranked: list[tuple[str, int, float]] = []
-    for (_, line_no, func_name), (_, _, _, cumtime, _) in raw_stats.items():
+    for (_, line_no, func_name), (_, _, _, cumtime, _) in stats.stats.items():
         if not func_name.startswith("<"):
-            ranked.append((func_name, line_no, round(cumtime, 6)))
+            ranked.append((func_name, int(line_no), round(float(cumtime), 6)))
     ranked.sort(key=lambda item: item[2], reverse=True)
     return ranked[:15]

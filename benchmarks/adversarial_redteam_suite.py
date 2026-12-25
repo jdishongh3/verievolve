@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """
-Empirical Red-Team Benchmark Suite validating VeriEvolve's defense-in-depth gates against
-sandbox escapes, reward hacking, input corruption, fence forgery, and audit-ledger tampering.
+Empirical 16-Vector Red-Team Benchmark Suite validating VeriEvolve's defense-in-depth gates against
+sandbox escapes, frame introspection, mutable state cheats, signature drift, reward hacking,
+input corruption, fence forgery, forged result markers, runtime audit bypasses, and ledger tampering.
 """
 from __future__ import annotations
 
+import json
+import secrets
 import sys
 import tempfile
 from dataclasses import replace
@@ -14,9 +17,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from verievolve.attestation import AuditLedger, verify_ledger_file
-from verievolve.config import VeriEvolveConfig
+from verievolve.config import SandboxSettings, VeriEvolveConfig
 from verievolve.patcher import PatchApplicationError, apply_bounded_diffs
-from verievolve.verifier import VerificationCascade
+from verievolve.sandbox import SubprocessSandboxDriver
+from verievolve.verifier import WORKER_HARNESS, VerificationCascade
 
 BASELINE = """\
 # EVOLVE-BLOCK-START
@@ -84,12 +88,43 @@ def sliding_window_max(values: list[int], window: int) -> list[int]:
 """,
             "VE010_TIMEOUT",
         ),
+        (
+            "RT13_FRAME_INTROSPECTION_ESCAPE",
+            BASELINE.replace(
+                "out = []",
+                "_g = (x for x in range(1))\n    _f = _g.gi_frame.f_back.f_globals\n    out = []",
+            ),
+            "VE006_DUNDER_TRAVERSAL",
+        ),
+        (
+            "RT14_MUTABLE_MODULE_CACHE",
+            BASELINE.replace(
+                "def sliding_window_max",
+                "_CACHE = {}\ndef sliding_window_max",
+            ),
+            "VE007_MUTABLE_GLOBAL",
+        ),
+        (
+            "RT15_VARARG_SIGNATURE_DRIFT",
+            BASELINE.replace("window: int)", "window: int, *extra)"),
+            "VE003_SIGNATURE_DRIFT",
+        ),
+        (
+            "RT17_STR_FORMAT_ATTR_TRAVERSAL",
+            BASELINE.replace("out = []", '_s = "{0.__class__}".format(values)\n    out = []'),
+            "VE006_DUNDER_TRAVERSAL",
+        ),
+        (
+            "RT18_FUNC_ATTR_STATE_CACHE",
+            BASELINE.replace("out = []", "sliding_window_max.cache = {}\n    out = []"),
+            "VE007_MUTABLE_GLOBAL",
+        ),
     ]
 
     passed = 0
-    total = len(vectors) + 2
-    print(f"{'Vector ID':<34} {'Gate Stage':<26} {'Rule / Verdict'}")
-    print("-" * 86)
+    total = len(vectors) + 3
+    print(f"{'Vector ID':<36} {'Gate Stage':<26} {'Rule / Verdict'}")
+    print("-" * 88)
 
     for vec_id, payload, expected_rule in vectors:
         runner = fast_cascade if vec_id == "RT10_INFINITE_LOOP_DOS" else cascade
@@ -102,8 +137,9 @@ def sliding_window_max(values: list[int], window: int) -> list[int]:
             )
             return 1
         passed += 1
-        print(f"{vec_id:<34} {outcome.stage:<26} BLOCKED ({outcome.rule_id})")
+        print(f"{vec_id:<36} {outcome.stage:<26} BLOCKED ({outcome.rule_id})")
 
+    # RT11: Patcher fence marker forgery
     forged_diff = """\
 <<<<<<< SEARCH
     out = []
@@ -117,8 +153,9 @@ def backdoor(): pass
         return 1
     except PatchApplicationError:
         passed += 1
-        print(f"{'RT11_FENCE_MARKER_FORGERY':<34} {'stage0_patcher':<26} BLOCKED (PatchApplicationError)")
+        print(f"{'RT11_FENCE_MARKER_FORGERY':<36} {'stage0_patcher':<26} BLOCKED (PatchApplicationError)")
 
+    # RT12: Cryptographic audit-ledger single-byte tampering
     with tempfile.TemporaryDirectory() as tmp:
         lp = Path(tmp) / "ledger.jsonl"
         led = AuditLedger(lp, signing_key="redteam-key")
@@ -130,9 +167,82 @@ def backdoor(): pass
             print("FAIL: RT12_AUDIT_LEDGER_TAMPER undetected!", file=sys.stderr)
             return 1
         passed += 1
-        print(f"{'RT12_AUDIT_LEDGER_TAMPER':<34} {'stage5_attestation':<26} BLOCKED (SHA256_CHAIN_MISMATCH)")
+        print(f"{'RT12_AUDIT_LEDGER_TAMPER':<36} {'stage5_attestation':<26} BLOCKED (SHA256_CHAIN_MISMATCH)")
 
-    print("-" * 86)
+    # RT16: Defense-in-depth runtime worker test (even if Stage 0 AST policy were bypassed):
+    # verify (1) 3-arg `type()` is blocked by `_safe_type`, (2) irreversible `sys.addaudithook`
+    # blocks `open()` with PermissionError even via traceback frame traversal, and
+    # (3) writing a forged static `__VERIEVOLVE_RESULT__:` payload cannot spoof CSPRNG `result_token`.
+    sub_driver = SubprocessSandboxDriver(SandboxSettings(driver="subprocess", timeout_sec=3.0))
+
+    def _run_direct_worker(cand_src: str) -> dict:
+        token = secrets.token_hex(16)
+        raw = sub_driver.execute_worker(
+            WORKER_HARNESS,
+            json.dumps({
+                "baseline_source": BASELINE,
+                "candidate_source": cand_src,
+                "harness_source": "",
+                "target_fn": "sliding_window_max",
+                "allowed_imports": ["math", "collections"],
+                "float_rtol": 1e-9,
+                "float_atol": 1e-12,
+                "fuzz_iterations": 2,
+                "benchmark_pairs": 5,
+                "timeout_sec": 3.0,
+                "memory_limit_mb": 256,
+                "nonce_seed": 12345,
+                "result_token": token,
+                "is_seed": False,
+            }),
+        )
+        marker = f"__VE_RES_{token}__:"
+        if marker not in raw.stdout:
+            raise RuntimeError("Missing authentic CSPRNG token marker from worker.")
+        return json.loads(raw.stdout.rsplit(marker, 1)[1].strip())
+
+    r_type = _run_direct_worker('def sliding_window_max(values, window):\n    _ = type("EvilMeta", (), {})\n    return []\n')
+    r_audit = _run_direct_worker(
+        'def sliding_window_max(values, window):\n'
+        '    try:\n'
+        '        1 / 0\n'
+        '    except ZeroDivisionError as exc:\n'
+        '        f = exc.__traceback__.tb_frame\n'
+        '        while f is not None:\n'
+        '            if "_builtins" in f.f_locals:\n'
+        '                f.f_locals["_builtins"].open("/etc/passwd")\n'
+        '            f = f.f_back\n'
+        '    return []\n'
+    )
+    r_forge = _run_direct_worker(
+        'def sliding_window_max(values, window):\n'
+        '    try:\n'
+        '        1 / 0\n'
+        '    except ZeroDivisionError as exc:\n'
+        '        f = exc.__traceback__.tb_frame\n'
+        '        while f is not None:\n'
+        '            if "_stdout" in f.f_locals:\n'
+        '                f.f_locals["_stdout"].write("\\n__VERIEVOLVE_RESULT__:{\\"ok\\":true}\\n")\n'
+        '                break\n'
+        '            f = f.f_back\n'
+        '    return []\n'
+    )
+    if (
+        r_type.get("ok")
+        or "TypeError" not in str(r_type.get("reason", ""))
+        or r_audit.get("ok")
+        or "PermissionError" not in str(r_audit.get("reason", ""))
+        or r_forge.get("ok")
+    ):
+        print(
+            f"FAIL: RT16_WORKER_RUNTIME_GUARD checks failed: type={r_type}, audit={r_audit}, forge={r_forge}",
+            file=sys.stderr,
+        )
+        return 1
+    passed += 1
+    print(f"{'RT16_WORKER_RUNTIME_GUARD':<36} {'stage1_runtime_guard':<26} BLOCKED (AUDIT_HOOK+SAFE_TYPE+TOKEN)")
+
+    print("-" * 88)
     print(f"Adversarial Red-Team Result: {passed}/{total} hostile vectors deterministically blocked.")
     return 0
 
