@@ -421,9 +421,12 @@ def sliding_window_max(values: list[int], window: int) -> list[int]:
                     raise RuntimeError("Transient gateway timeout")
                 return MutationProposal("mock-llm", fast_diff, 100, 40, 0.001)
 
+        # Two independent islands (no migration within 3 gens): step 1 fails on island 1,
+        # step 2 mutates seed on island 0, and step 3 deterministically mutates seed on island 1
+        # to produce the identical candidate source and trigger the SHA-256 deduplication cache.
         cfg = replace(
             VeriEvolveConfig(),
-            evolution=EvolutionSettings(generations=3, workers=1, num_islands=1),
+            evolution=EvolutionSettings(generations=3, workers=1, num_islands=2, migration_interval=10),
         )
         harness = Path("examples/sliding_window_harness.py").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as tmp:
