@@ -34,9 +34,10 @@ def _is_timeout_returncode(returncode: int, elapsed_sec: float, timeout_sec: flo
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
     """Terminates the child process and any POSIX process-group descendants cleanly."""
+    killpg = getattr(os, "killpg", None)
     try:
-        if os.name == "posix" and hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGKILL)
+        if os.name == "posix" and killpg is not None:
+            killpg(proc.pid, _SIGKILL_NUM)
         else:
             proc.kill()
     except OSError:
