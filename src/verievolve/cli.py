@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sqlite3
 import sys
@@ -46,6 +47,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     if dest.exists() and not args.force:
         print(f"Error: {dest} already exists (pass --force to overwrite).", file=sys.stderr)
         return 1
+    dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(DEFAULT_TOML_TEMPLATE, encoding="utf-8")
     print(f"Wrote enterprise policy config to {dest}")
     return 0
@@ -53,8 +55,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     target_path = Path(args.target)
-    if not target_path.exists():
+    if not target_path.is_file():
         print(f"Error: target file not found: {target_path}", file=sys.stderr)
+        return 1
+    if args.config and not Path(args.config).is_file():
+        print(f"Error: config file not found: {args.config}", file=sys.stderr)
         return 1
 
     cfg = load_config(args.config)
@@ -74,7 +79,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     cfg = replace(cfg, evolution=evo_cfg, sandbox=sbx_cfg)
 
-    harness_src = Path(args.harness).read_text(encoding="utf-8") if args.harness else None
+    harness_src: str | None = None
+    if args.harness:
+        harness_path = Path(args.harness)
+        if not harness_path.is_file():
+            print(f"Error: harness file not found: {harness_path}", file=sys.stderr)
+            return 1
+        harness_src = harness_path.read_text(encoding="utf-8")
     provider = create_default_provider(args.provider)
 
     engine = EvolutionEngine(
@@ -106,7 +117,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "elapsed_sec": summary.elapsed_sec,
             "ledger_verified": summary.ledger_verified,
             "artifact_dir": str(summary.artifact_dir),
-        }, indent=2))
+        }, indent=2, allow_nan=False))
     elif not args.quiet:
         c = summary.champion
         print("\n=== VeriEvolve Certified Champion ===")
@@ -126,7 +137,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def _cmd_verify_ledger(args: argparse.Namespace) -> int:
     ok, msg, count = verify_ledger_file(args.ledger, signing_key=args.signing_key)
     if args.json:
-        print(json.dumps({"ok": ok, "entries": count, "message": msg}))
+        print(json.dumps({"ok": ok, "entries": count, "message": msg}, allow_nan=False))
     else:
         stream = sys.stdout if ok else sys.stderr
         print(msg, file=stream)
@@ -135,17 +146,23 @@ def _cmd_verify_ledger(args: argparse.Namespace) -> int:
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
     db_path = Path(args.db)
-    if not db_path.exists():
+    if not db_path.is_file():
         print(f"Error: database not found: {db_path}", file=sys.stderr)
         return 1
-    conn = sqlite3.connect(str(db_path))
-    rows = conn.execute(
-        "SELECT candidate_id, generation, parent_id, speedup_x, instruction_reduction_x, "
-        "p_value, peak_memory_kb, niche_json, model_id "
-        "FROM candidates ORDER BY fitness DESC LIMIT ?",
-        (args.limit,),
-    ).fetchall()
-    conn.close()
+    if args.limit < 1:
+        print("Error: --limit must be >= 1.", file=sys.stderr)
+        return 1
+    try:
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+            rows = conn.execute(
+                "SELECT candidate_id, generation, parent_id, speedup_x, instruction_reduction_x, "
+                "p_value, peak_memory_kb, niche_json, model_id "
+                "FROM candidates ORDER BY fitness DESC LIMIT ?",
+                (args.limit,),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        print(f"Error: failed to read archive {db_path}: {exc}", file=sys.stderr)
+        return 1
 
     if args.json:
         payload = [
@@ -162,7 +179,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             }
             for cid, gen, pid, spd, ire, pval, mem, niche_j, mid in rows
         ]
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, indent=2, allow_nan=False))
         return 0
 
     print(
@@ -182,6 +199,9 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if not target.exists():
         print(f"Error: scan path not found: {target}", file=sys.stderr)
         return 1
+    if args.limit < 1:
+        print("Error: --limit must be >= 1.", file=sys.stderr)
+        return 1
 
     hotspots = scan_repository_hotspots(
         target,
@@ -194,13 +214,17 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             print("Error: --wrap-fn requires a single Python file path.", file=sys.stderr)
             return 1
         original = target.read_text(encoding="utf-8")
-        wrapped = wrap_function_with_evolve_block(original, args.wrap_fn)
+        try:
+            wrapped = wrap_function_with_evolve_block(original, args.wrap_fn)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         target.write_text(wrapped, encoding="utf-8")
         print(f"Wrapped `{args.wrap_fn}` in {target} with # EVOLVE-BLOCK markers.")
         return 0
 
     if args.json:
-        print(json.dumps([asdict(h) for h in hotspots], indent=2))
+        print(json.dumps([asdict(h) for h in hotspots], indent=2, allow_nan=False))
         return 0
 
     if not hotspots:

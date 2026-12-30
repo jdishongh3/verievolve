@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from verievolve.patcher import START_MARKER
+
 _LOOP_NODES = (
     ast.For, ast.AsyncFor, ast.While,
     ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
@@ -41,6 +43,11 @@ def _analyze_function_ast(fn_node: ast.AST) -> tuple[int, int]:
     return max_depth, node_count
 
 
+def _has_evolve_fence(source: str) -> bool:
+    """Matches `patcher.split_evolve_scaffold` line-exact fence marker detection."""
+    return any(ln.strip() == START_MARKER for ln in source.replace("\r\n", "\n").splitlines())
+
+
 def scan_repository_hotspots(
     root_dir: str | Path,
     min_loop_depth: int = 2,
@@ -55,8 +62,11 @@ def scan_repository_hotspots(
             rel_parts = py_file.relative_to(root).parts
             if any(part.startswith(".") or part in _SKIP_DIRS for part in rel_parts):
                 continue
-        source = py_file.read_text(encoding="utf-8", errors="ignore")
-        if skip_fenced and "# EVOLVE-BLOCK-START" in source:
+        try:
+            source = py_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if skip_fenced and _has_evolve_fence(source):
             continue
         try:
             tree = ast.parse(source)
@@ -83,7 +93,7 @@ def scan_repository_hotspots(
 
 def wrap_function_with_evolve_block(source: str, function_name: str) -> str:
     """Wraps a top-level Python function in `# EVOLVE-BLOCK-START / END` markers if not already fenced."""
-    if "# EVOLVE-BLOCK-START" in source:
+    if _has_evolve_fence(source):
         return source
     tree = ast.parse(source)
     target = next(

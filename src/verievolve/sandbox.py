@@ -29,7 +29,7 @@ _LOGGER = logging.getLogger(__name__)
 def _is_timeout_returncode(returncode: int, elapsed_sec: float, timeout_sec: float, stderr: str) -> bool:
     if returncode in _EXPLICIT_TIMEOUT_RETURNCODES:
         return True
-    return returncode in _KILL_RETURNCODES and not stderr.strip() and elapsed_sec >= max(0.5, timeout_sec * 0.8)
+    return returncode in _KILL_RETURNCODES and not stderr.strip() and elapsed_sec >= timeout_sec * 0.8
 
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
@@ -40,11 +40,16 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
             killpg(proc.pid, _SIGKILL_NUM)
         else:
             proc.kill()
-    except OSError:
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        _LOGGER.debug("Process-group termination fell back to proc.kill(): %s", exc)
         try:
             proc.kill()
-        except OSError:
-            pass
+        except ProcessLookupError:
+            return
+        except OSError as kill_exc:
+            _LOGGER.debug("Fallback proc.kill() failed for pid %s: %s", proc.pid, kill_exc)
 
 
 @dataclass(frozen=True)
@@ -89,49 +94,49 @@ class SubprocessSandboxDriver(SandboxDriver):
         # When tests patch subprocess.run directly, honor subprocess.run cleanly; otherwise use
         # process-group isolated Popen on POSIX so no descendant process can survive timeout.
         if os.name == "posix" and subprocess.run.__module__ == "subprocess":
-            proc: subprocess.Popen[str] | None = None
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    env=self._minimal_env,
-                    start_new_session=True,
-                )
-                stdout, stderr = proc.communicate(input=stdin_json, timeout=self.settings.timeout_sec)
-                elapsed = time.monotonic() - t0
-                rc = proc.returncode if proc.returncode is not None else -1
-                if _is_timeout_returncode(rc, elapsed, self.settings.timeout_sec, stderr):
+            with subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=self._minimal_env,
+                start_new_session=True,
+            ) as proc:
+                try:
+                    stdout, stderr = proc.communicate(
+                        input=stdin_json, timeout=self.settings.timeout_sec
+                    )
+                    elapsed = time.monotonic() - t0
+                    rc = proc.returncode if proc.returncode is not None else -1
+                    if _is_timeout_returncode(rc, elapsed, self.settings.timeout_sec, stderr):
+                        return RawSandboxResult(
+                            timed_out=True,
+                            returncode=rc,
+                            stdout="",
+                            stderr=f"Exceeded {self.settings.timeout_sec}s execution timeout.",
+                            driver_name=self.name,
+                        )
+                    return RawSandboxResult(
+                        timed_out=False,
+                        returncode=rc,
+                        stdout=stdout,
+                        stderr=stderr,
+                        driver_name=self.name,
+                    )
+                except subprocess.TimeoutExpired:
+                    _terminate_process_group(proc)
+                    try:
+                        proc.communicate(timeout=2.0)
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        _LOGGER.debug("Timed-out sandbox drain interrupted: %s", exc)
                     return RawSandboxResult(
                         timed_out=True,
-                        returncode=rc,
+                        returncode=-9,
                         stdout="",
                         stderr=f"Exceeded {self.settings.timeout_sec}s execution timeout.",
                         driver_name=self.name,
                     )
-                return RawSandboxResult(
-                    timed_out=False,
-                    returncode=rc,
-                    stdout=stdout,
-                    stderr=stderr,
-                    driver_name=self.name,
-                )
-            except subprocess.TimeoutExpired:
-                if proc is not None:
-                    _terminate_process_group(proc)
-                    try:
-                        proc.communicate(timeout=2.0)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-                return RawSandboxResult(
-                    timed_out=True,
-                    returncode=-9,
-                    stdout="",
-                    stderr=f"Exceeded {self.settings.timeout_sec}s execution timeout.",
-                    driver_name=self.name,
-                )
 
         try:
             completed = subprocess.run(

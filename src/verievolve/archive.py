@@ -82,13 +82,18 @@ def _pareto_skyline_ids(points: list[tuple[int, int, float, int]]) -> list[int]:
     # `sky_mem` is strictly increasing and `sky_ast` is strictly decreasing.
     sky_mem: list[float] = []
     sky_ast: list[int] = []
-    # Track exact 3D tuples already accepted onto the frontier so identical duplicates stay non-dominated.
-    accepted_coords: set[tuple[int, float, int]] = set()
+    # Track exact (mem, ast) pairs accepted within the current `ns` group so duplicate 3D points
+    # stay non-dominated using O(ties_per_ns) auxiliary memory instead of O(N).
+    cur_ns: int | None = None
+    cur_ns_coords: set[tuple[float, int]] = set()
     winner_ids: list[int] = []
 
     for cid, ns, mem, ast_n in ordered:
-        coord = (ns, mem, ast_n)
-        if coord in accepted_coords:
+        if ns != cur_ns:
+            cur_ns = ns
+            cur_ns_coords.clear()
+        sub_coord = (mem, ast_n)
+        if sub_coord in cur_ns_coords:
             winner_ids.append(cid)
             continue
 
@@ -98,7 +103,7 @@ def _pareto_skyline_ids(points: list[tuple[int, int, float, int]]) -> list[int]:
             # Dominated by an earlier point with <= ns, <= mem, <= ast_n (and not identical coord)
             continue
 
-        accepted_coords.add(coord)
+        cur_ns_coords.add(sub_coord)
         winner_ids.append(cid)
 
         # Insert (mem, ast_n) into the 2D skyline and prune any entries it dominates (mem_j >= mem and ast_j >= ast_n)
@@ -353,6 +358,10 @@ class LineageArchive:
     ) -> tuple[CandidateRecord, list[CandidateRecord]]:
         with self._lock:
             elites = list(self.islands[island_id % self.num_islands].values())
+            if not elites:
+                elites = [c for g in self.islands for c in g.values()]
+            if not elites:
+                raise RuntimeError("Lineage archive contains no candidates to sample.")
             weights = [max(c.fitness, 0.05) for c in elites]
             parent = self._rng.choices(elites, weights=weights, k=1)[0]
             diverse = [c for c in elites if c.niche != parent.niche]
@@ -375,8 +384,12 @@ class LineageArchive:
         with self._lock:
             if self.num_islands < 2:
                 return
-            leaders = [max(g.values(), key=lambda c: c.fitness) for g in self.islands if g]
-            for idx, migrant in enumerate(leaders):
+            leaders: list[tuple[int, CandidateRecord]] = [
+                (idx, max(g.values(), key=lambda c: c.fitness))
+                for idx, g in enumerate(self.islands)
+                if g
+            ]
+            for idx, migrant in leaders:
                 target_grid = self.islands[(idx + 1) % self.num_islands]
                 incumbent = target_grid.get(migrant.niche)
                 if incumbent is None or migrant.fitness > incumbent.fitness:
@@ -385,6 +398,8 @@ class LineageArchive:
     def champion(self) -> CandidateRecord:
         with self._lock:
             all_elites = [c for g in self.islands for c in g.values()]
+            if not all_elites:
+                raise RuntimeError("Lineage archive contains no candidates.")
             sig_elites = [c for c in all_elites if c.statistically_significant and c.model_id != "seed"]
             pool = sig_elites if sig_elites else all_elites
             return max(pool, key=lambda c: c.fitness)

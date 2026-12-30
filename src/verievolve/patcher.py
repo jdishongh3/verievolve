@@ -7,7 +7,7 @@ START_MARKER = "# EVOLVE-BLOCK-START"
 END_MARKER = "# EVOLVE-BLOCK-END"
 
 DIFF_PATTERN = re.compile(
-    r"<<<<<<< SEARCH\r?\n(.*?)\r?\n=======\r?\n(.*?)\r?\n>>>>>>> REPLACE",
+    r"<<<<<<< SEARCH\r?\n(.*?)\r?\n=======\r?\n(?:(.*?)\r?\n)?>>>>>>> REPLACE",
     re.DOTALL,
 )
 
@@ -33,10 +33,6 @@ def split_evolve_scaffold(source: str) -> tuple[str, str, str]:
     )
 
 
-def _normalize_trailing_ws(text: str) -> str:
-    return "\n".join(line.rstrip() for line in text.splitlines())
-
-
 def apply_bounded_diffs(parent_source: str, raw_response: str) -> str:
     header, mutable, footer = split_evolve_scaffold(parent_source)
     cleaned_response = raw_response.replace("\r\n", "\n")
@@ -52,20 +48,23 @@ def apply_bounded_diffs(parent_source: str, raw_response: str) -> str:
             raise PatchApplicationError("Attempted to forge or modify EVOLVE-BLOCK fence markers.")
 
         if search_block in updated:
-            updated = updated.replace(search_block, replace_block, 1)
+            if replace_block == "" and (search_block + "\n") in updated:
+                updated = updated.replace(search_block + "\n", "", 1)
+            else:
+                updated = updated.replace(search_block, replace_block, 1)
             continue
 
-        # Fallback: trailing-whitespace-insensitive line matching
+        # Fallback: O(M) trailing-whitespace-insensitive line matching
         search_lines = search_block.splitlines()
         search_len = len(search_lines)
         if search_len == 0:
             raise PatchApplicationError("SEARCH block must contain at least one line.")
-        norm_search = "\n".join(line.rstrip() for line in search_lines)
+        norm_search = [line.rstrip() for line in search_lines]
         mut_lines = updated.splitlines(keepends=True)
+        norm_mut = [line.rstrip() for line in mut_lines]
         matched_span: tuple[int, int] | None = None
-        for i in range(len(mut_lines) - search_len + 1):
-            candidate_chunk = "".join(mut_lines[i : i + search_len])
-            if _normalize_trailing_ws(candidate_chunk) == norm_search:
+        for i in range(len(norm_mut) - search_len + 1):
+            if norm_mut[i : i + search_len] == norm_search:
                 matched_span = (i, i + search_len)
                 break
 
@@ -74,14 +73,25 @@ def apply_bounded_diffs(parent_source: str, raw_response: str) -> str:
                 "SEARCH block did not match verbatim lines inside mutable region."
             )
         lo, hi = matched_span
-        rep_with_nl = replace_block if replace_block.endswith("\n") else replace_block + "\n"
-        mut_lines[lo:hi] = [rep_with_nl]
+        if replace_block == "":
+            mut_lines[lo:hi] = []
+        else:
+            rep_with_nl = replace_block if replace_block.endswith("\n") else replace_block + "\n"
+            mut_lines[lo:hi] = [rep_with_nl]
         updated = "".join(mut_lines)
 
     if updated == mutable:
         raise PatchApplicationError("Applied patch produced an identical no-op program.")
+    if updated and not updated.endswith("\n"):
+        updated += "\n"
+    if START_MARKER in updated or END_MARKER in updated:
+        raise PatchApplicationError("Attempted to forge or modify EVOLVE-BLOCK fence markers.")
 
-    return f"{header}{updated}{footer}"
+    result = f"{header}{updated}{footer}"
+    res_header, _, res_footer = split_evolve_scaffold(result)
+    if res_header != header or res_footer != footer:
+        raise PatchApplicationError("Applied patch corrupted EVOLVE-BLOCK scaffold boundaries.")
+    return result
 
 
 def generate_unified_git_patch(

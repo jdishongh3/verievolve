@@ -19,6 +19,18 @@ from verievolve.patcher import split_evolve_scaffold
 _T = TypeVar("_T")
 
 _RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_MAX_RESPONSE_BYTES: int = 2 * 1024 * 1024  # 2 MiB ceiling against response-flood DoS
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Blocks HTTP 3xx redirects to prevent SSRF pivots and Bearer token leakage."""
+
+    def redirect_request(  # type: ignore[override]
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        raise ProviderError(
+            f"Blocked HTTP {code} redirect from provider endpoint to `{newurl}`."
+        )
 
 SYSTEM_PROMPT = (
     "You are VeriEvolve, an enterprise algorithmic superoptimizer. "
@@ -43,10 +55,22 @@ class MutationProposal:
 
 def _validate_http_base_url(url: str) -> str:
     cleaned = url.strip().rstrip("/")
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError(
+            f"Invalid provider base_url {url!r}: whitespace and control characters are prohibited."
+        )
     parsed = urllib.parse.urlparse(cleaned)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(
             f"Invalid provider base_url {url!r}: only http:// and https:// endpoints with a host are permitted."
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"Invalid provider base_url {url!r}: embedded credentials in URL are prohibited."
+        )
+    if parsed.query or parsed.fragment:
+        raise ValueError(
+            f"Invalid provider base_url {url!r}: query strings and fragments are prohibited."
         )
     return cleaned
 
@@ -75,8 +99,12 @@ def _retry_call(
             return fn()
         except Exception as exc:
             last_exc = exc
-            if attempt >= attempts - 1 or not _is_transient_error(exc):
-                raise ProviderError(f"Mutation provider request failed: {exc}") from exc
+            transient = _is_transient_error(exc)
+            err_msg = str(exc)
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            if attempt >= attempts - 1 or not transient:
+                raise ProviderError(f"Mutation provider request failed: {err_msg}") from exc
             jitter = random.uniform(0.0, base_delay_sec * 0.25)
             delay = min(15.0, base_delay_sec * (2**attempt) + jitter)
             sleep_fn(delay)
@@ -207,9 +235,16 @@ class OpenAICompatibleProvider(MutationProvider):
             method="POST",
         )
 
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+
         def _invoke() -> dict[str, Any]:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                parsed = json.loads(resp.read().decode("utf-8"))
+            with opener.open(req, timeout=self.timeout_sec) as resp:
+                raw_bytes = resp.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+                    raise ProviderError(
+                        f"OpenAI-compatible endpoint response exceeded {_MAX_RESPONSE_BYTES} byte safety cap."
+                    )
+                parsed = json.loads(raw_bytes.decode("utf-8"))
                 if not isinstance(parsed, dict):
                     raise ProviderError("OpenAI-compatible endpoint returned non-object JSON.")
                 return parsed

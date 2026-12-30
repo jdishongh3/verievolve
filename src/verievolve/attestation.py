@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,12 +31,41 @@ SARIF_RULE_DESCRIPTIONS: dict[str, str] = {
     "VE012_SEMANTIC_MISMATCH": "Candidate failed differential equivalence, immutability, or stateless determinism checks.",
     "VE013_MEMORY_CAP": "Candidate exceeded traced peak heap memory ceiling.",
     "VE014_FORMAL_COUNTEREXAMPLE": "Z3 symbolic equivalence solver produced a counterexample.",
+    "VE_PROVIDER_ERROR": "Mutation provider request failed or returned a malformed response.",
     "VE_CHAMPION_CERTIFIED": "Candidate passed all deterministic, differential, and statistical verification gates.",
 }
 
+_REQUIRED_LEDGER_KEYS: frozenset[str] = frozenset({
+    "seq",
+    "timestamp_utc",
+    "event_type",
+    "prev_hash",
+    "payload",
+    "entry_hash",
+})
+_ALLOWED_LEDGER_KEYS: frozenset[str] = _REQUIRED_LEDGER_KEYS | frozenset({"hmac_sha256"})
+
 
 def _canonical_json(data: dict[str, Any]) -> str:
-    return json.dumps(data, sort_keys=True, separators=(",", ":"))
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def atomic_write_text(path: str | Path, content: str) -> Path:
+    """Crash-safe atomic file write via sibling temp file, fsync, and os.replace."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return out
 
 
 def _read_last_nonempty_line(path: Path) -> str | None:
@@ -81,9 +111,22 @@ class AuditLedger:
         if self.ledger_path.exists():
             tail_line = _read_last_nonempty_line(self.ledger_path)
             if tail_line is not None:
-                tail = json.loads(tail_line)
-                self._seq = int(tail["seq"])
-                self._last_hash = str(tail["entry_hash"])
+                try:
+                    tail = json.loads(tail_line)
+                    if not isinstance(tail, dict):
+                        raise TypeError("Ledger tail entry must be a JSON object.")
+                    seq_val = tail["seq"]
+                    if type(seq_val) is not int or seq_val < 1:
+                        raise ValueError("Ledger tail entry has invalid `seq`.")
+                    hash_val = tail["entry_hash"]
+                    if not isinstance(hash_val, str) or len(hash_val) != 64:
+                        raise ValueError("Ledger tail entry has invalid `entry_hash`.")
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Cannot append to corrupt audit ledger {self.ledger_path}: {exc}"
+                    ) from exc
+                self._seq = seq_val
+                self._last_hash = hash_val
 
     def record_event(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -107,6 +150,7 @@ class AuditLedger:
             with self.ledger_path.open("a", encoding="utf-8") as fh:
                 fh.write(_canonical_json(record) + "\n")
                 fh.flush()
+                os.fsync(fh.fileno())
 
             self._last_hash = entry_hash
             return record
@@ -139,34 +183,56 @@ def verify_ledger_file(ledger_path: str | Path, signing_key: str | None = None) 
             except json.JSONDecodeError as exc:
                 return False, f"Corrupt ledger JSON at line {line_no}: {exc.msg}", count
 
-            if entry.get("seq") != count:
+            entry_keys = set(entry.keys())
+            unexpected = entry_keys - _ALLOWED_LEDGER_KEYS
+            if unexpected:
+                return (
+                    False,
+                    f"Unexpected unhashed fields {sorted(unexpected)} at line {line_no}.",
+                    count,
+                )
+            missing = _REQUIRED_LEDGER_KEYS - entry_keys
+            if missing:
+                return (
+                    False,
+                    f"Missing required ledger fields {sorted(missing)} at line {line_no}.",
+                    count,
+                )
+
+            if type(entry["seq"]) is not int or entry["seq"] != count:
                 return False, f"Sequence gap at line {line_no}: expected seq={count}, got {entry.get('seq')}", count
-            if entry.get("prev_hash") != expected_prev:
+            if not isinstance(entry["prev_hash"], str) or not hmac.compare_digest(entry["prev_hash"], expected_prev):
                 return False, f"Broken hash chain at line {line_no}: prev_hash mismatch.", count
+            if not isinstance(entry["entry_hash"], str):
+                return False, f"Invalid entry_hash type at line {line_no}.", count
+
+            body = {
+                "seq": entry["seq"],
+                "timestamp_utc": entry["timestamp_utc"],
+                "event_type": entry["event_type"],
+                "prev_hash": entry["prev_hash"],
+                "payload": entry["payload"],
+            }
 
             try:
-                body = {
-                    "seq": entry["seq"],
-                    "timestamp_utc": entry["timestamp_utc"],
-                    "event_type": entry["event_type"],
-                    "prev_hash": entry["prev_hash"],
-                    "payload": entry["payload"],
-                }
-            except KeyError as exc:
-                return False, f"Missing required ledger field {exc} at line {line_no}.", count
-
-            recomputed = hashlib.sha256(_canonical_json(body).encode("utf-8")).hexdigest()
-            if recomputed != entry.get("entry_hash"):
+                recomputed = hashlib.sha256(_canonical_json(body).encode("utf-8")).hexdigest()
+            except ValueError as exc:
+                return False, f"Invalid non-canonical payload at line {line_no}: {exc}", count
+            if not hmac.compare_digest(recomputed, entry["entry_hash"]):
                 return False, f"Payload tamper detected at line {line_no}: entry_hash mismatch.", count
 
             if key_bytes:
-                if "hmac_sha256" not in entry:
-                    return False, f"Missing HMAC signature at line {line_no} (signing key configured).", count
+                mac_val = entry.get("hmac_sha256")
+                if not isinstance(mac_val, str):
+                    return False, f"Missing or invalid HMAC signature at line {line_no} (signing key configured).", count
                 expected_mac = hmac.new(key_bytes, recomputed.encode("utf-8"), hashlib.sha256).hexdigest()
-                if not hmac.compare_digest(expected_mac, str(entry["hmac_sha256"])):
+                if not hmac.compare_digest(expected_mac, mac_val):
                     return False, f"Invalid HMAC signature at line {line_no}.", count
 
             expected_prev = recomputed
+
+    if count == 0:
+        return False, f"Audit ledger is empty (0 entries): {path}", 0
 
     return True, f"Verified {count} tamper-evident ledger entries (head={expected_prev[:16]}...).", count
 
@@ -221,9 +287,9 @@ def export_slsa_provenance(
             },
         },
     }
-    out = Path(output_path)
-    out.write_text(json.dumps(statement, indent=2) + "\n", encoding="utf-8")
-    return out
+    return atomic_write_text(
+        output_path, json.dumps(statement, indent=2, allow_nan=False) + "\n"
+    )
 
 
 def export_sarif_report(
@@ -309,6 +375,6 @@ def export_sarif_report(
             }
         ],
     }
-    out = Path(output_path)
-    out.write_text(json.dumps(sarif, indent=2) + "\n", encoding="utf-8")
-    return out
+    return atomic_write_text(
+        output_path, json.dumps(sarif, indent=2, allow_nan=False) + "\n"
+    )

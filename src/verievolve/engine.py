@@ -11,6 +11,7 @@ from typing import Any
 from verievolve.archive import CandidateRecord, LineageArchive, sha256_text
 from verievolve.attestation import (
     AuditLedger,
+    atomic_write_text,
     export_sarif_report,
     export_slsa_provenance,
     verify_ledger_file,
@@ -78,18 +79,36 @@ class EvolutionEngine:
         )
         self.ledger = AuditLedger(self.export_dir / "audit_ledger.jsonl")
         self._eval_cache: dict[str, EvalOutcome] = {}
+        self._eval_inflight: dict[str, threading.Event] = {}
         self._eval_cache_lock = threading.Lock()
 
     def _evaluate_cached(self, candidate_src: str) -> tuple[EvalOutcome, bool]:
+        """Single-flight SHA-256 deduplicated evaluation cache across concurrent workers."""
         digest = sha256_text(candidate_src)
-        with self._eval_cache_lock:
-            cached = self._eval_cache.get(digest)
-        if cached is not None:
-            return cached, True
+        while True:
+            with self._eval_cache_lock:
+                cached = self._eval_cache.get(digest)
+                if cached is not None:
+                    return cached, True
+                wait_ev = self._eval_inflight.get(digest)
+                if wait_ev is None:
+                    own_ev = threading.Event()
+                    self._eval_inflight[digest] = own_ev
+                    break
+            wait_ev.wait()
 
-        outcome = self.cascade.evaluate(candidate_src)
+        try:
+            outcome = self.cascade.evaluate(candidate_src)
+        except BaseException:
+            with self._eval_cache_lock:
+                self._eval_inflight.pop(digest, None)
+                own_ev.set()
+            raise
+
         with self._eval_cache_lock:
             self._eval_cache[digest] = outcome
+            self._eval_inflight.pop(digest, None)
+            own_ev.set()
         return outcome, False
 
     def _propose_and_verify_single(
@@ -237,7 +256,7 @@ class EvolutionEngine:
                         s_id,
                         isl,
                         seed_rec,
-                        list(recent_rejections),
+                        recent_rejections[-8:],
                     )
                     in_flight[fut] = s_id
 
@@ -382,10 +401,10 @@ class EvolutionEngine:
             },
         )
 
-        # Write enterprise deliverable bundle
-        (self.export_dir / "champion.py").write_text(champ.source, encoding="utf-8")
+        # Write enterprise deliverable bundle atomically
+        atomic_write_text(self.export_dir / "champion.py", champ.source)
         git_patch = generate_unified_git_patch(self.target_source, champ.source, self.target_filename)
-        (self.export_dir / "champion.patch").write_text(git_patch, encoding="utf-8")
+        atomic_write_text(self.export_dir / "champion.patch", git_patch)
 
         export_slsa_provenance(
             output_path=self.export_dir / "attestation.slsa.json",
@@ -422,8 +441,9 @@ class EvolutionEngine:
             "ledger_verified": ledger_ok,
             "pareto_frontier_ids": [c.candidate_id for c in pareto],
         }
-        (self.export_dir / "summary.json").write_text(
-            json.dumps(summary_json, indent=2) + "\n", encoding="utf-8"
+        atomic_write_text(
+            self.export_dir / "summary.json",
+            json.dumps(summary_json, indent=2, allow_nan=False) + "\n",
         )
 
         return EvolutionSummary(

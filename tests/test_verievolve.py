@@ -644,6 +644,527 @@ def count_anomalous_windows(latencies_ms: list[int], threshold_sum: int) -> int:
                 ctr_res = RootlessContainerDriver("docker", SandboxSettings(timeout_sec=1.5)).execute_worker("pass", "{}")
                 self.assertTrue(ctr_res.timed_out)
 
+    def test_policy_blocks_operator_matchclass_internal_imports_and_hidden_caches(self) -> None:
+        cfg = VeriEvolveConfig()
+        cases = [
+            (
+                BASELINE.replace(
+                    "def sliding_window_max",
+                    "from operator import attrgetter\ndef sliding_window_max",
+                ),
+                "VE005_BANNED_IDENTIFIER",
+            ),
+            (
+                BASELINE.replace(
+                    "def sliding_window_max",
+                    "from operator import methodcaller\ndef sliding_window_max",
+                ),
+                "VE005_BANNED_IDENTIFIER",
+            ),
+            (
+                BASELINE.replace(
+                    "def sliding_window_max",
+                    "from operator import *\ndef sliding_window_max",
+                ),
+                "VE004_UNAUTHORIZED_IMPORT",
+            ),
+            (
+                BASELINE.replace(
+                    "def sliding_window_max",
+                    "from collections import _sys\ndef sliding_window_max",
+                ),
+                "VE004_UNAUTHORIZED_IMPORT",
+            ),
+            (
+                BASELINE.replace(
+                    "def sliding_window_max",
+                    "from collections.abc import sys as s\ndef sliding_window_max",
+                ),
+                "VE004_UNAUTHORIZED_IMPORT",
+            ),
+            (
+                BASELINE.replace(
+                    "def sliding_window_max",
+                    "from collections import __builtins__ as b\ndef sliding_window_max",
+                ),
+                "VE005_BANNED_IDENTIFIER",
+            ),
+            (
+                BASELINE.replace(
+                    "out = []",
+                    "match values:\n        case list(__class__=c):\n            pass\n    out = []",
+                ),
+                "VE006_DUNDER_TRAVERSAL",
+            ),
+            (
+                BASELINE.replace(
+                    "def sliding_window_max",
+                    "if True:\n    _CACHE = {}\ndef sliding_window_max",
+                ),
+                "VE007_MUTABLE_GLOBAL",
+            ),
+            (
+                BASELINE.replace(
+                    "def sliding_window_max",
+                    "class _Box:\n    cache = {}\ndef sliding_window_max",
+                ),
+                "VE007_MUTABLE_GLOBAL",
+            ),
+            (
+                BASELINE.replace(
+                    "def sliding_window_max",
+                    "(_CACHE := {})\ndef sliding_window_max",
+                ),
+                "VE007_MUTABLE_GLOBAL",
+            ),
+            (
+                BASELINE.replace(
+                    "def sliding_window_max",
+                    "def _mk(f):\n    c = {}\n    return f\n@_mk\ndef _h(x):\n    return x\ndef sliding_window_max",
+                ),
+                "VE007_MUTABLE_GLOBAL",
+            ),
+            (
+                BASELINE.replace("out = []", "_f = lambda x, _c={}: x\n    out = []"),
+                "VE007_MUTABLE_GLOBAL",
+            ),
+            (
+                BASELINE.replace("out = []", '_cls = type("Evil", (), {})\n    out = []'),
+                "VE005_BANNED_IDENTIFIER",
+            ),
+        ]
+        for src, expected_rule in cases:
+            rep = analyze_static_policy(src, BASELINE, "sliding_window_max", cfg.policy)
+            self.assertFalse(rep.ok, msg=f"Unexpectedly allowed: {src}")
+            self.assertEqual(rep.rule_id, expected_rule, msg=rep.message)
+
+    def test_worker_thread_isolation_blocks_token_theft_systemexit_and_gc_scan(self) -> None:
+        driver = SubprocessSandboxDriver(SandboxSettings(driver="subprocess", timeout_sec=3.0))
+
+        def _exec_direct(cand_src: str) -> dict[str, object]:
+            token = secrets.token_hex(16)
+            payload = json.dumps({
+                "baseline_source": BASELINE,
+                "candidate_source": cand_src,
+                "harness_source": "",
+                "target_fn": "sliding_window_max",
+                "allowed_imports": ["math", "collections", "operator"],
+                "float_rtol": 1e-9,
+                "float_atol": 1e-12,
+                "fuzz_iterations": 2,
+                "benchmark_pairs": 5,
+                "timeout_sec": 3.0,
+                "memory_limit_mb": 256,
+                "nonce_seed": 99,
+                "result_token": token,
+                "is_seed": False,
+            })
+            raw = driver.execute_worker(WORKER_HARNESS, payload)
+            marker = f"__VE_RES_{token}__:"
+            self.assertIn(marker, raw.stdout)
+            return dict(json.loads(raw.stdout.rsplit(marker, 1)[1].strip()))
+
+        # Walking every frame on the untrusted thread stack must not expose result_token/_emit,
+        # and raising SystemExit must be trapped on T2 rather than exiting the worker cleanly.
+        r_iso = _exec_direct(
+            "def sliding_window_max(values, window):\n"
+            "    try:\n"
+            "        1 / 0\n"
+            "    except ZeroDivisionError as exc:\n"
+            "        f = exc.__traceback__.tb_frame\n"
+            "        while f is not None:\n"
+            "            for secret_name in ('result_token', '_emit', 'base_samples_ns', 'cand_samples_ns'):\n"
+            "                if secret_name in f.f_locals:\n"
+            "                    raise RuntimeError('LEAKED:' + secret_name)\n"
+            "            if '_builtins' in f.f_locals:\n"
+            "                raise f.f_locals['_builtins'].SystemExit(0)\n"
+            "            f = f.f_back\n"
+            "    return []\n"
+        )
+        self.assertFalse(r_iso["ok"])
+        self.assertNotIn("LEAKED:", str(r_iso["reason"]))
+        self.assertIn("SystemExit", str(r_iso["reason"]))
+
+        # Heap scanning via gc.get_objects() must be blocked by the irreversible audit hook
+        r_gc = _exec_direct(
+            "def sliding_window_max(values, window):\n"
+            "    try:\n"
+            "        1 / 0\n"
+            "    except ZeroDivisionError as exc:\n"
+            "        f = exc.__traceback__.tb_frame\n"
+            "        while f is not None:\n"
+            "            if '_builtins' in f.f_locals:\n"
+            "                f.f_locals['_builtins'].__import__('gc').get_objects()\n"
+            "            f = f.f_back\n"
+            "    return []\n"
+        )
+        self.assertFalse(r_gc["ok"])
+        self.assertIn("PermissionError", str(r_gc["reason"]))
+
+    def test_verifier_catches_type_corrupting_input_mutation_and_sandboxes_z3(self) -> None:
+        cfg = VeriEvolveConfig()
+        cascade = VerificationCascade(BASELINE, "sliding_window_max", cfg)
+
+        # In-place mutation converting int `1` -> `True` or `1.0` equals original via `==`,
+        # so strict-type immutability checking must still catch and reject it.
+        type_mut_cheat = """\
+# EVOLVE-BLOCK-START
+def sliding_window_max(values: list[int], window: int) -> list[int]:
+    if not values or window <= 0 or window > len(values):
+        return []
+    res = [max(values[i : i + window]) for i in range(len(values) - window + 1)]
+    values[0] = float(values[0])
+    return res
+# EVOLVE-BLOCK-END
+"""
+        out = cascade.evaluate(type_mut_cheat)
+        self.assertFalse(out.ok)
+        self.assertIn("mutated", out.reason.lower())
+
+        # Optional Z3 check must execute via the SandboxDriver (never exec in host process)
+        fake_sandbox = mock.Mock(spec=SubprocessSandboxDriver)
+        fake_sandbox.name = "mock-sandbox"
+        z3_harness = (
+            "def verify_with_z3(z3, cand_ns):\n"
+            "    return True, 'proved'\n"
+        )
+        from verievolve.verifier import _optional_z3_check
+
+        def _fake_exec(worker_script: str, stdin_json: str) -> object:
+            req = json.loads(stdin_json)
+            tok = req["result_token"]
+            return mock.Mock(
+                timed_out=False,
+                returncode=0,
+                stdout=f'\n__VE_Z3_{tok}__:{{"ok": true, "status": "proved"}}\n',
+                stderr="",
+            )
+
+        fake_sandbox.execute_worker.side_effect = _fake_exec
+        z3_ok, z3_status = _optional_z3_check(
+            z3_harness, BASELINE, cfg.policy.allowed_imports, sandbox=fake_sandbox
+        )
+        self.assertTrue(z3_ok)
+        self.assertEqual(z3_status, "proved")
+        fake_sandbox.execute_worker.assert_called_once()
+
+    def test_patcher_split_fence_forgery_and_hotspot_docstring_consistency(self) -> None:
+        # Two-step split-patch fence forgery must be rejected after cumulative application
+        split_forged_diff = """\
+<<<<<<< SEARCH
+    out = []
+=======
+# EVOLVE-BLOCK-SPLIT_MARKER
+    out = []
+>>>>>>> REPLACE
+<<<<<<< SEARCH
+SPLIT_MARKER
+=======
+END
+>>>>>>> REPLACE"""
+        with self.assertRaises(PatchApplicationError):
+            apply_bounded_diffs(BASELINE, split_forged_diff)
+
+        # Hotspot wrapper must NOT confuse a docstring mentioning # EVOLVE-BLOCK-START with a real fence
+        from verievolve.hotspot import wrap_function_with_evolve_block
+
+        src_with_doc = (
+            '"""Docs explaining # EVOLVE-BLOCK-START fences."""\n'
+            "def slow(xs: list[int]) -> int:\n"
+            "    s = 0\n"
+            "    for a in xs:\n"
+            "        for b in xs:\n"
+            "            s += a + b\n"
+            "    return s\n"
+        )
+        wrapped = wrap_function_with_evolve_block(src_with_doc, "slow")
+        header, mutable, footer = split_evolve_scaffold(wrapped)
+        self.assertIn("Docs explaining # EVOLVE-BLOCK-START", header)
+        self.assertIn("def slow", mutable)
+        self.assertTrue(footer.strip().startswith("# EVOLVE-BLOCK-END"))
+
+    def test_ledger_rejects_truncation_extra_fields_and_bool_seq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_ledger = Path(tmp) / "empty.jsonl"
+            empty_ledger.write_text("", encoding="utf-8")
+            ok_empty, _, cnt_empty = verify_ledger_file(empty_ledger)
+            self.assertFalse(ok_empty)
+            self.assertEqual(cnt_empty, 0)
+
+            ledger_file = Path(tmp) / "audit.jsonl"
+            ledger = AuditLedger(ledger_file)
+            ledger.record_event("SEED", {"speedup": 1.0})
+
+            # Inject an unhashed top-level field
+            entry = json.loads(ledger_file.read_text(encoding="utf-8").strip())
+            entry["unhashed_override"] = True
+            ledger_file.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+            ok_extra, msg_extra, _ = verify_ledger_file(ledger_file)
+            self.assertFalse(ok_extra)
+            self.assertIn("unexpected", msg_extra.lower())
+
+            # Replace integer seq=1 with boolean true
+            del entry["unhashed_override"]
+            entry["seq"] = True
+            ledger_file.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+            ok_bool, _, _ = verify_ledger_file(ledger_file)
+            self.assertFalse(ok_bool)
+
+    def test_config_and_provider_hardening_guards(self) -> None:
+        # Container CLI flag injection & NaN bounds bypasses must raise ValueError
+        with self.assertRaises(ValueError):
+            SandboxSettings(container_image="--privileged")
+        with self.assertRaises(ValueError):
+            SandboxSettings(container_runtime="--bad")
+        with self.assertRaises(ValueError):
+            SandboxSettings(cpu_limit="-1.0")
+        with self.assertRaises(ValueError):
+            SandboxSettings(timeout_sec=float("nan"))
+        with self.assertRaises(ValueError):
+            VerificationSettings(significance_alpha=float("nan"))
+
+        # Provider base_url must reject credentials, queries, fragments, and control chars
+        for bad_url in (
+            "https://user:pass@api.example/v1",
+            "https://api.example/v1?x=1",
+            "https://api.example/v1#frag",
+            "https://api.example/v1\r\nX-Injected: 1",
+        ):
+            with self.assertRaises(ValueError):
+                OpenAICompatibleProvider(base_url=bad_url)
+
+    def test_archive_migrate_ring_handles_empty_island_correctly(self) -> None:
+        elite_out = EvalOutcome(
+            ok=True, stage="verified", rule_id="OK", reason="ok",
+            sandbox_driver="isolated-subprocess", candidate_median_ns=1_000,
+            speedup_x=5.0, p_value=0.0, statistically_significant=True,
+            baseline_instructions=1000, candidate_instructions=200,
+            instruction_reduction_x=5.0, peak_memory_kb=4.0, ast_nodes=40,
+            cyclomatic_complexity=4, niche=(0, 1, 0),
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            LineageArchive(Path(tmp) / "lineage.db", num_islands=2) as arc,
+        ):
+            arc.insert_verified(1, 1, 0, BASELINE, elite_out, "demo")
+            self.assertEqual(len(arc.islands[0]), 0)
+            self.assertEqual(len(arc.islands[1]), 1)
+            arc.migrate_ring()
+            # Leader on island 1 must migrate to island (1 + 1) % 2 == 0
+            self.assertEqual(len(arc.islands[0]), 1)
+
+    def test_pass2_second_order_policy_self_rebind_metaclass_and_annotations(self) -> None:
+        cfg = VeriEvolveConfig()
+        blocked_cases = [
+            # Unbound method setting `self.cache` outside `__init__`
+            BASELINE.replace(
+                "def sliding_window_max",
+                "class _S:\n    def _set(self, v):\n        self.cache = v\ndef sliding_window_max",
+            ),
+            # Rebinding `self` inside `__init__`
+            BASELINE.replace(
+                "def sliding_window_max",
+                "class _S:\n    def __init__(self, target):\n        self = target\n        self.cache = {}\ndef sliding_window_max",
+            ),
+            # Rebinding `self` via except-as inside `__init__`
+            BASELINE.replace(
+                "def sliding_window_max",
+                "class _S:\n    def __init__(self, target):\n        try:\n            1 / 0\n        except ZeroDivisionError as self:\n            self.cache = {}\ndef sliding_window_max",
+            ),
+            # Nested function inside `__init__` setting `self.cache`
+            BASELINE.replace(
+                "def sliding_window_max",
+                "class _S:\n    def __init__(self):\n        def _leak(self):\n            self.cache = {}\ndef sliding_window_max",
+            ),
+            # Metaclass import-time closure factory
+            BASELINE.replace(
+                "def sliding_window_max",
+                "def _mk(n, b, ns):\n    c = {}\n    return lambda: c\nclass _S(metaclass=_mk):\n    pass\ndef sliding_window_max",
+            ),
+            # Dynamic call inside type annotation
+            BASELINE.replace(
+                "def sliding_window_max",
+                "def _mk():\n    return int\ndef _h(x: _mk()) -> int:\n    return x\ndef sliding_window_max",
+            ),
+        ]
+        for src in blocked_cases:
+            rep = analyze_static_policy(src, BASELINE, "sliding_window_max", cfg.policy)
+            self.assertFalse(rep.ok, msg=f"Second-order bypass unexpectedly passed: {src}")
+            self.assertEqual(rep.rule_id, "VE007_MUTABLE_GLOBAL")
+
+    def test_pass2_strict_config_bool_rejection_and_zero_line_patch_deletion(self) -> None:
+        from verievolve.config import load_config
+
+        with self.assertRaises(TypeError):
+            PolicySettings(max_cyclomatic_complexity=True)
+        with self.assertRaises(TypeError):
+            EvolutionSettings(workers=True)
+        with self.assertRaises(TypeError):
+            SandboxSettings(timeout_sec=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_toml = Path(tmp) / "bad.toml"
+            bad_toml.write_text('[sandbox]\nrequire_container = "false"\n', encoding="utf-8")
+            with self.assertRaises(TypeError):
+                load_config(bad_toml)
+
+        # Zero-line deletion diff (`=======\n>>>>>>> REPLACE`) must delete target lines cleanly
+        del_diff = "<<<<<<< SEARCH\n    out = []\n=======\n>>>>>>> REPLACE"
+        patched = apply_bounded_diffs(BASELINE, del_diff)
+        self.assertNotIn("    out = []\n", patched)
+        split_evolve_scaffold(patched)
+
+    def test_pass2_verifier_empty_harness_dict_key_types_and_float_list_fastpath(self) -> None:
+        cfg = VeriEvolveConfig()
+        empty_harness = "def generate_inputs(rng, mode):\n    return []\n"
+        cascade_empty = VerificationCascade(
+            BASELINE, "sliding_window_max", cfg, harness_source=empty_harness
+        )
+        res_empty = cascade_empty.evaluate(BASELINE)
+        self.assertFalse(res_empty.ok)
+        self.assertIn("zero", res_empty.reason.lower())
+
+        # Strict dict key type check: `{1: 10}` != `{True: 10}`
+        dict_base = """\
+# EVOLVE-BLOCK-START
+def make_map(xs: list[int]) -> dict[int, int]:
+    return {1: len(xs)}
+# EVOLVE-BLOCK-END
+"""
+        dict_bool_cheat = """\
+# EVOLVE-BLOCK-START
+def make_map(xs: list[int]) -> dict[int, int]:
+    return {True: len(xs)}
+# EVOLVE-BLOCK-END
+"""
+        dict_cascade = VerificationCascade(dict_base, "make_map", cfg)
+        res_dict = dict_cascade.evaluate(dict_bool_cheat)
+        self.assertFalse(res_dict.ok)
+        self.assertEqual(res_dict.rule_id, "VE012_SEMANTIC_MISMATCH")
+
+        # Homogeneous float list fast path handles NaN and float tolerance accurately
+        flt_base = """\
+# EVOLVE-BLOCK-START
+def scale_floats(xs: list[float]) -> list[float]:
+    return [x * 0.5 for x in xs]
+# EVOLVE-BLOCK-END
+"""
+        flt_opt = """\
+# EVOLVE-BLOCK-START
+def scale_floats(xs: list[float]) -> list[float]:
+    return [x / 2.0 for x in xs]
+# EVOLVE-BLOCK-END
+"""
+        flt_harness = (
+            "def generate_inputs(rng, mode):\n"
+            "    if mode == 'smoke':\n"
+            "        return [(([1.0, float('nan'), -2.5],), {})]\n"
+            "    return [(([rng.uniform(-10.0, 10.0) for _ in range(16)],), {}) for _ in range(6)]\n"
+        )
+        flt_cfg = replace(
+            cfg, verification=VerificationSettings(fuzz_iterations=4, benchmark_pairs=5)
+        )
+        flt_res = VerificationCascade(
+            flt_base, "scale_floats", flt_cfg, harness_source=flt_harness
+        ).evaluate(flt_opt)
+        self.assertTrue(flt_res.ok, msg=flt_res.reason)
+
+    def test_pass2_singleflight_concurrent_dedup_and_cli_subcommands(self) -> None:
+        import threading
+        import time
+
+        fast_diff = """\
+<<<<<<< SEARCH
+    out = []
+    for i in range(len(values) - window + 1):
+        best = values[i]
+        for j in range(i + 1, i + window):
+            if values[j] > best:
+                best = values[j]
+        out.append(best)
+    return out
+=======
+    return [max(values[i : i + window]) for i in range(len(values) - window + 1)]
+>>>>>>> REPLACE"""
+
+        class SameDiffProvider(MutationProvider):
+            def propose(self, prompt: str, step: int) -> MutationProposal:
+                return MutationProposal("same-llm", fast_diff, 50, 20, 0.0)
+
+        cfg = replace(
+            VeriEvolveConfig(),
+            evolution=EvolutionSettings(generations=4, workers=4, num_islands=1),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "sf_artifacts"
+            engine = EvolutionEngine(
+                target_source=BASELINE,
+                target_fn="sliding_window_max",
+                config=cfg,
+                export_dir=out_dir,
+                provider=SameDiffProvider(),
+            )
+            eval_calls = {"cand": 0}
+            eval_lock = threading.Lock()
+            orig_eval = engine.cascade.evaluate
+
+            def _counting_eval(src: str) -> EvalOutcome:
+                if src != BASELINE:
+                    time.sleep(0.05)
+                    with eval_lock:
+                        eval_calls["cand"] += 1
+                return orig_eval(src)
+
+            engine.cascade.evaluate = _counting_eval  # type: ignore[method-assign]
+            summary = engine.run(verbose=False)
+            self.assertEqual(eval_calls["cand"], 1)
+            self.assertGreaterEqual(summary.cache_hits, 3)
+
+            # CLI init, run --generations 0 --json, verify-ledger --json, inspect --json & error paths
+            cfg_out = Path(tmp) / "nested" / "verievolve.toml"
+            self.assertEqual(cli_main(["init", "-o", str(cfg_out)]), 0)
+            self.assertTrue(cfg_out.is_file())
+            self.assertEqual(cli_main(["init", "-o", str(cfg_out)]), 1)
+
+            zero_dir = Path(tmp) / "zero_gen"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc0 = cli_main([
+                    "run", "examples/sliding_window.py",
+                    "--fn", "sliding_window_max",
+                    "--provider", "demo",
+                    "--generations", "0",
+                    "--export-dir", str(zero_dir),
+                    "--json",
+                ])
+            self.assertEqual(rc0, 0)
+            parsed0 = json.loads(buf.getvalue())
+            self.assertTrue(parsed0["ledger_verified"])
+            self.assertEqual(parsed0["verified_count"], 0)
+
+            buf_led = io.StringIO()
+            with redirect_stdout(buf_led):
+                rc_led = cli_main(["verify-ledger", str(zero_dir / "audit_ledger.jsonl"), "--json"])
+            self.assertEqual(rc_led, 0)
+            self.assertTrue(json.loads(buf_led.getvalue())["ok"])
+
+            buf_ins = io.StringIO()
+            with redirect_stdout(buf_ins):
+                rc_ins = cli_main(["inspect", str(zero_dir / "lineage.db"), "--json"])
+            self.assertEqual(rc_ins, 0)
+            self.assertEqual(len(json.loads(buf_ins.getvalue())), 1)
+
+            # Error exit codes on missing harness / invalid limit
+            self.assertEqual(
+                cli_main([
+                    "run", "examples/sliding_window.py",
+                    "--fn", "sliding_window_max",
+                    "--harness", str(Path(tmp) / "nonexistent.py"),
+                ]),
+                1,
+            )
+            self.assertEqual(cli_main(["inspect", str(zero_dir / "lineage.db"), "--limit", "0"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

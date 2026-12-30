@@ -1,21 +1,19 @@
 from __future__ import annotations
 
-import builtins
 import json
 import math
 import secrets
 import threading
 from dataclasses import dataclass
-from typing import Any
 
-from verievolve.config import VeriEvolveConfig
+from verievolve.config import SandboxSettings, VeriEvolveConfig
 from verievolve.policy import (
     BaselineProfile,
     StaticPolicyReport,
     analyze_static_policy,
     build_baseline_profile,
 )
-from verievolve.sandbox import SandboxDriver, create_sandbox_driver
+from verievolve.sandbox import SandboxDriver, SubprocessSandboxDriver, create_sandbox_driver
 
 WORKER_HARNESS = r"""
 import builtins
@@ -24,9 +22,23 @@ import json
 import math
 import random
 import sys
+import threading
 import time
 import tracemalloc
 import types
+
+
+def _apply_rlimit(res_mod, res_id: int, soft: int, hard: int) -> bool:
+    try:
+        _, cur_hard = res_mod.getrlimit(res_id)
+        inf = getattr(res_mod, "RLIM_INFINITY", -1)
+        if cur_hard != inf and cur_hard >= 0:
+            hard = min(hard, cur_hard)
+            soft = min(soft, hard)
+        res_mod.setrlimit(res_id, (soft, hard))
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def _main() -> None:
@@ -37,25 +49,33 @@ def _main() -> None:
     _stdout = _sys.stdout
 
     payload = _json.loads(_sys.stdin.read())
-    result_token = str(payload["result_token"])
+    result_token = str(payload.pop("result_token"))
     mem_mb = int(payload["memory_limit_mb"])
 
+    timeout_f = max(0.5, float(payload["timeout_sec"]))
+    cpu_sec = max(2, int(math.ceil(timeout_f)))
     try:
         import resource
-        import signal
-        timeout_f = max(0.5, float(payload["timeout_sec"]))
-        cpu_sec = max(2, int(math.ceil(timeout_f)))
-        # Distinct soft/hard limits ensure the Linux kernel delivers SIGXCPU before SIGKILL.
-        resource.setrlimit(resource.RLIMIT_CPU, (cpu_sec, cpu_sec + 1))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+    except ImportError:
+        resource = None
+    if resource is not None:
+        # Clamp against existing hard caps and apply each limit independently so one failure
+        # never disables the remaining OS resource guards.
+        _apply_rlimit(resource, resource.RLIMIT_CPU, cpu_sec, cpu_sec + 1)
+        _apply_rlimit(resource, resource.RLIMIT_FSIZE, 0, 0)
         if hasattr(resource, "RLIMIT_CORE"):
-            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            _apply_rlimit(resource, resource.RLIMIT_CORE, 0, 0)
+        if _sys.platform.startswith("linux") and hasattr(resource, "RLIMIT_AS"):
+            mem_bytes = mem_mb * 1024 * 1024
+            _apply_rlimit(resource, resource.RLIMIT_AS, mem_bytes, mem_bytes)
+    _timer_armed = False
+    try:
+        import signal
         if hasattr(signal, "setitimer") and hasattr(signal, "ITIMER_REAL"):
             signal.setitimer(signal.ITIMER_REAL, timeout_f)
-        if _sys.platform.startswith("linux"):
-            resource.setrlimit(resource.RLIMIT_AS, (mem_mb * 1024 * 1024, mem_mb * 1024 * 1024))
-    except Exception:
-        pass
+            _timer_armed = True
+    except (ImportError, OSError, ValueError):
+        _timer_armed = False
 
     allowed_imports = frozenset(payload["allowed_imports"])
     base_src = payload["baseline_source"]
@@ -74,10 +94,9 @@ def _main() -> None:
     for mod_name in allowed_imports:
         try:
             _real_import(mod_name, None, None, (), 0)
-        except Exception:
-            pass
+        except ImportError:
+            continue
     import copy as _copy_mod
-    _ast_mod = None
     _synth_arg_specs: list[tuple[str, str | None]] | None = None
     if not harness_src.strip():
         import ast as _ast_mod
@@ -86,18 +105,19 @@ def _main() -> None:
             n for n in _base_tree.body if isinstance(n, _ast_mod.FunctionDef) and n.name == fn_name
         )
         _synth_arg_specs = []
-        for _arg in _base_fn_node.args.args:
+        for _arg in (*_base_fn_node.args.posonlyargs, *_base_fn_node.args.args):
             _ann = _arg.annotation
             if isinstance(_ann, _ast_mod.Name):
-                _synth_arg_specs.append((_ann.id, None))
+                _synth_arg_specs.append((_ann.id.lower(), None))
             elif isinstance(_ann, _ast_mod.Subscript) and isinstance(_ann.value, _ast_mod.Name):
-                _inner = _ann.slice.id if isinstance(_ann.slice, _ast_mod.Name) else None
-                _synth_arg_specs.append((_ann.value.id, _inner))
+                _inner = _ann.slice.id.lower() if isinstance(_ann.slice, _ast_mod.Name) else None
+                _synth_arg_specs.append((_ann.value.id.lower(), _inner))
             else:
                 _synth_arg_specs.append(("list", "int"))
 
     def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if level != 0 or name.split(".")[0] not in allowed_imports:
+        parts = name.split(".")
+        if level != 0 or parts[0] not in allowed_imports or any(p.startswith("_") for p in parts):
             raise ImportError(f"Policy blocked runtime import: {name}")
         return _real_import(name, globals, locals, fromlist, level)
 
@@ -145,6 +165,8 @@ def _main() -> None:
             if not obj or set(map(type, obj)) <= _atomic_types:
                 return obj.copy()
             return {_fast_clone(x, _depth + 1) for x in obj}
+        if t is bytearray:
+            return obj.copy()
         return _copy_mod.deepcopy(obj)
 
     def _values_equal(expected, actual, rtol: float, atol: float) -> bool:
@@ -155,6 +177,14 @@ def _main() -> None:
             if math.isnan(expected) and math.isnan(actual):
                 return True
             return math.isclose(expected, actual, rel_tol=rtol, abs_tol=atol)
+        if t_exp is complex:
+            r_ok = (math.isnan(expected.real) and math.isnan(actual.real)) or math.isclose(
+                expected.real, actual.real, rel_tol=rtol, abs_tol=atol
+            )
+            i_ok = (math.isnan(expected.imag) and math.isnan(actual.imag)) or math.isclose(
+                expected.imag, actual.imag, rel_tol=rtol, abs_tol=atol
+            )
+            return r_ok and i_ok
         if t_exp is list or t_exp is tuple:
             if len(expected) != len(actual):
                 return False
@@ -163,11 +193,22 @@ def _main() -> None:
             exp_types = set(map(type, expected))
             if len(exp_types) == 1:
                 only_t = next(iter(exp_types))
-                if only_t in _exact_eq_types and set(map(type, actual)) == exp_types:
-                    return expected == actual
+                if set(map(type, actual)) == exp_types:
+                    if only_t in _exact_eq_types:
+                        return expected == actual
+                    if only_t is float:
+                        return all(
+                            (math.isnan(e) and math.isnan(a))
+                            or math.isclose(e, a, rel_tol=rtol, abs_tol=atol)
+                            for e, a in zip(expected, actual)
+                        )
             return all(_values_equal(e, a, rtol, atol) for e, a in zip(expected, actual))
         if t_exp is dict:
-            if expected.keys() != actual.keys():
+            if len(expected) != len(actual) or expected.keys() != actual.keys():
+                return False
+            exp_key_sig = {(type(k), k) for k in expected}
+            act_key_sig = {(type(k), k) for k in actual}
+            if exp_key_sig != act_key_sig:
                 return False
             return all(_values_equal(expected[k], actual[k], rtol, atol) for k in expected)
         return expected == actual
@@ -187,10 +228,16 @@ def _main() -> None:
                 return "".join(rng.choice(alphabet) for _ in range(n_len))
             if kind == "bool":
                 return bool(rng.getrandbits(1))
-            if kind == "list":
+            if kind in ("list", "sequence", "iterable"):
                 if inner == "float":
                     return [rng.uniform(-1e4, 1e4) for _ in range(n_len)]
+                if inner == "str":
+                    return [f"s{rng.randint(0, 999)}" for _ in range(n_len)]
                 return [rng.randint(-50_000, 50_000) for _ in range(n_len)]
+            if kind == "tuple":
+                if inner == "float":
+                    return tuple(rng.uniform(-1e4, 1e4) for _ in range(n_len))
+                return tuple(rng.randint(-50_000, 50_000) for _ in range(n_len))
             return [rng.randint(-10_000, 10_000) for _ in range(n_len)]
 
         cases = []
@@ -206,6 +253,106 @@ def _main() -> None:
             if isinstance(c, types.CodeType):
                 acc.extend(_collect_code_objects(c))
         return acc
+
+    # Compile & load trusted baseline + harness BEFORE arming the irreversible audit hook.
+    base_ns = {"__builtins__": safe_builtins}
+    cand_ns = {"__builtins__": safe_builtins}
+    try:
+        base_code = compile(base_src, "<baseline>", "exec")
+        exec(base_code, base_ns)
+        input_provider = None
+        if harness_src.strip():
+            harness_ns = {"__builtins__": _builtins, "random": random}
+            exec(compile(harness_src, "<harness>", "exec"), harness_ns)
+            input_provider = harness_ns.get("generate_inputs")
+        elif callable(base_ns.get("__verievolve_inputs__")):
+            input_provider = base_ns["__verievolve_inputs__"]
+        cand_code = compile(cand_src, "<candidate>", "exec")
+    except Exception as exc:
+        _emit({"ok": False, "stage": "stage1_compile", "reason": repr(exc)})
+        return
+
+    # Thread-Isolated Untrusted Execution Plane:
+    # Keep `result_token`, `_emit`, timing clocks, and oracle arrays strictly on Thread T1.
+    # Untrusted `exec(cand_code)` and invocations run on Thread T2 so even a full Stage 0 bypass
+    # walking `tb_frame.f_back` can never locate `result_token`, `_emit`, or exit the worker.
+    _req_lock = threading.Lock()
+    _done_lock = threading.Lock()
+    _req_lock.acquire()
+    _done_lock.acquire()
+    # [fn, args, kwargs, ret, err, opcode_targets, opcode_count]
+    _slot: list = [None, None, None, None, None, None, 0]
+
+    def _make_untrusted_runner(req_l, done_l, slot_buf, b_mod, out_stream, sys_mod):
+        def _runner() -> None:
+            # Expose `_builtins` and `_stdout` locally (matching defense-in-depth RT16 audit tests)
+            # while isolating T1's `result_token`, `_emit`, and benchmark clock off this call stack.
+            _builtins = b_mod
+            _stdout = out_stream
+            while True:
+                req_l.acquire()
+                fn, a, kw, trace_targets = slot_buf[0], slot_buf[1], slot_buf[2], slot_buf[5]
+                if fn is None:
+                    done_l.release()
+                    return
+                slot_buf[3] = None
+                slot_buf[4] = None
+                slot_buf[6] = 0
+                try:
+                    if trace_targets is not None:
+                        _op_total = 0
+
+                        def _opcode_tracer(frame, event, arg):
+                            nonlocal _op_total
+                            if frame.f_code in trace_targets:
+                                frame.f_trace_opcodes = True
+                                if event == "opcode":
+                                    _op_total += 1
+                            return _opcode_tracer
+
+                        prev_trace = sys_mod.gettrace()
+                        sys_mod.settrace(_opcode_tracer)
+                        try:
+                            slot_buf[3] = fn(*a, **kw)
+                        finally:
+                            sys_mod.settrace(prev_trace)
+                        slot_buf[6] = _op_total
+                    else:
+                        slot_buf[3] = fn(*a, **kw)
+                except BaseException as exc:
+                    slot_buf[4] = exc
+                finally:
+                    slot_buf[0] = slot_buf[1] = slot_buf[2] = slot_buf[5] = None
+                    done_l.release()
+
+        return _runner
+
+    _iso_thread = threading.Thread(
+        target=_make_untrusted_runner(_req_lock, _done_lock, _slot, _builtins, _stdout, _sys),
+        daemon=True,
+    )
+    _iso_thread.start()
+
+    def _run_isolated(fn, args: tuple, kwargs: dict, trace_targets=None):
+        _slot[0] = fn
+        _slot[1] = args
+        _slot[2] = kwargs
+        _slot[5] = trace_targets
+        _req_lock.release()
+        _done_lock.acquire()
+        err = _slot[4]
+        if err is not None:
+            raise err
+        return _slot[3]
+
+    def _shutdown_isolated() -> None:
+        _slot[0] = None
+        _slot[1] = None
+        _slot[2] = None
+        _slot[5] = None
+        _req_lock.release()
+        _done_lock.acquire()
+        _iso_thread.join(timeout=1.0)
 
     def _count_instructions(code_root: types.CodeType, fn, args: tuple, kwargs: dict) -> int:
         targets = set(c for c in _collect_code_objects(code_root) if c is not code_root)
@@ -228,7 +375,7 @@ def _main() -> None:
                 mon.register_callback(tool_id, mon.events.INSTRUCTION, _cb)
                 for c in targets:
                     mon.set_local_events(tool_id, c, mon.events.INSTRUCTION)
-                fn(*call_args, **call_kwargs)
+                _run_isolated(fn, call_args, call_kwargs)
             finally:
                 for c in targets:
                     mon.set_local_events(tool_id, c, 0)
@@ -237,69 +384,54 @@ def _main() -> None:
                 mon.free_tool_id(tool_id)
             return total
 
-        # Python 3.10 / 3.11 deterministic bytecode opcode tracer fallback
-        def _opcode_tracer(frame, event, arg):
-            nonlocal total
-            if frame.f_code in targets:
-                frame.f_trace_opcodes = True
-                if event == "opcode":
-                    total += 1
-            return _opcode_tracer
-
-        prev_trace = _sys.gettrace()
-        _sys.settrace(_opcode_tracer)
-        try:
-            fn(*call_args, **call_kwargs)
-        finally:
-            _sys.settrace(prev_trace)
-        return total
+        # Python 3.10 / 3.11 deterministic per-thread bytecode opcode tracer fallback
+        _run_isolated(fn, call_args, call_kwargs, trace_targets=targets)
+        return int(_slot[6])
 
     def _measure_peak_memory_kb(fn, args: tuple, kwargs: dict) -> float:
         c_args = _fast_clone(args)
         c_kwargs = _fast_clone(kwargs)
         tracemalloc.start()
         try:
-            fn(*c_args, **c_kwargs)
+            _run_isolated(fn, c_args, c_kwargs)
             _, peak_bytes = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
         return round(peak_bytes / 1024.0, 3)
 
-    # Compile & load trusted baseline + harness BEFORE arming the irreversible audit hook.
-    base_ns = {"__builtins__": safe_builtins}
-    cand_ns = {"__builtins__": safe_builtins}
-    try:
-        base_code = compile(base_src, "<baseline>", "exec")
-        exec(base_code, base_ns)
-        input_provider = None
-        if harness_src.strip():
-            harness_ns = {"__builtins__": _builtins, "random": random}
-            exec(compile(harness_src, "<harness>", "exec"), harness_ns)
-            input_provider = harness_ns.get("generate_inputs")
-        elif callable(base_ns.get("__verievolve_inputs__")):
-            input_provider = base_ns["__verievolve_inputs__"]
-        cand_code = compile(cand_src, "<candidate>", "exec")
-    except Exception as exc:
-        _emit({"ok": False, "stage": "stage1_compile", "reason": repr(exc)})
-        return
-
     # Arm stateless, permanent, irreversible CPython audit hook (no mutable toggle to flip).
     _blocked_audit_events = frozenset({
         "open",
-        "os.system", "os.popen", "os.fork", "os.forkpty", "os.spawn",
-        "os.remove", "os.unlink", "os.rmdir", "os.rename", "os.replace",
+        "os.system", "os.popen", "os.fork", "os.forkpty", "os.spawn", "os.posix_spawn",
+        "os.exec", "os.remove", "os.unlink", "os.rmdir", "os.rename", "os.replace",
         "os.mkdir", "os.chmod", "os.chown", "os.truncate", "os.kill", "os.killpg",
-        "subprocess.Popen", "socket.connect", "socket.bind", "socket.getaddrinfo",
-        "socket.sendmsg", "socket.sendto", "urllib.Request",
-        "ctypes.dlopen", "ctypes.dlsym", "ctypes.call_function",
-        "sys._getframe", "sys._current_frames", "code.__new__", "compile",
+        "os.listdir", "os.scandir", "os.putenv", "os.unsetenv",
+        "subprocess.Popen", "pty.spawn", "socket.__new__", "socket.connect", "socket.bind",
+        "socket.getaddrinfo", "socket.sendmsg", "socket.sendto", "urllib.Request",
+        "ctypes.dlopen", "ctypes.dlsym", "ctypes.call_function", "mmap.__new__",
+        "sys._getframe", "sys._current_frames", "sys.setprofile",
+        "gc.get_objects", "gc.get_referrers", "gc.get_referents",
+        "code.__new__", "compile", "builtins.input",
         "shutil.rmtree", "shutil.move", "shutil.copyfile", "webbrowser.open",
+    })
+    _blocked_import_roots = frozenset({
+        "os", "posix", "nt", "subprocess", "ctypes", "_ctypes", "socket", "_socket",
+        "ssl", "http", "urllib", "ftplib", "smtplib", "telnetlib", "shutil", "tempfile",
+        "pathlib", "glob", "io", "_io", "fcntl", "pty", "termios", "signal", "resource",
+        "multiprocessing", "concurrent", "threading", "importlib", "runpy", "code",
+        "codeop", "marshal", "pickle", "_pickle", "shelve", "sqlite3", "webbrowser",
+        "inspect", "gc", "traceback", "linecache", "sysconfig", "platform", "getpass",
+        "pwd", "grp", "mmap", "cffi", "winreg", "msvcrt",
     })
     _permitted_exec = cand_code
 
     def _irreversible_audit_hook(event: str, args: tuple) -> None:
         if event in _blocked_audit_events:
             raise PermissionError(f"Blocked by VeriEvolve irreversible runtime audit hook: {event}")
+        if event == "import":
+            mod = str(args[0]) if args else ""
+            if mod.split(".")[0] in _blocked_import_roots:
+                raise PermissionError(f"Blocked restricted import by VeriEvolve audit hook: {mod}")
         if event == "exec":
             if args and args[0] is _permitted_exec:
                 return
@@ -309,169 +441,362 @@ def _main() -> None:
         _sys.addaudithook(_irreversible_audit_hook)
 
     try:
-        exec(cand_code, cand_ns)
-    except Exception as exc:
-        _emit({"ok": False, "stage": "stage1_compile", "reason": repr(exc)})
-        return
-
-    base_fn = base_ns.get(fn_name)
-    cand_fn = cand_ns.get(fn_name)
-    if not callable(base_fn) or not callable(cand_fn):
-        _emit({"ok": False, "stage": "stage1_compile", "reason": f"`{fn_name}` is not callable."})
-        return
-
-    def _get_inputs(seed_val: int, mode: str):
-        rng = random.Random(seed_val)
-        if input_provider is not None:
-            return input_provider(rng, mode)
-        return _synthesize_from_annotations(rng, mode)
-
-    # Stage 1: Smoke, Immutability & Stateless Idempotency Check
-    smoke_cases = _get_inputs(104729, "smoke")
-    for idx, (args, kwargs) in enumerate(smoke_cases):
-        orig_args = _fast_clone(args)
-        orig_kwargs = _fast_clone(kwargs)
-        expected = base_fn(*_fast_clone(args), **_fast_clone(kwargs))
         try:
-            cand_args = _fast_clone(args)
-            cand_kwargs = _fast_clone(kwargs)
-            got_first = cand_fn(*cand_args, **cand_kwargs)
-            got_second = cand_fn(*_fast_clone(args), **_fast_clone(kwargs))
-        except Exception as exc:
-            _emit({"ok": False, "stage": "stage1_contract", "reason": f"Smoke #{idx} raised {exc!r}"})
+            _run_isolated(_builtins.exec, (cand_code, cand_ns), {})
+        except BaseException as exc:
+            _emit({"ok": False, "stage": "stage1_compile", "reason": repr(exc)})
             return
 
-        if cand_args != orig_args or cand_kwargs != orig_kwargs:
-            _emit({"ok": False, "stage": "stage1_contract", "reason": "Candidate mutated caller input arguments in-place."})
-            return
-        if not _values_equal(expected, got_first, rtol, atol):
-            _emit({"ok": False, "stage": "stage1_contract", "reason": f"Output mismatch on smoke fixture #{idx}."})
-            return
-        if not _values_equal(got_first, got_second, rtol, atol):
-            _emit({"ok": False, "stage": "stage1_contract", "reason": "Non-deterministic or stateful behavior across repeated calls."})
+        base_fn = base_ns.get(fn_name)
+        cand_fn = cand_ns.get(fn_name)
+        if not callable(base_fn) or not callable(cand_fn):
+            _emit({"ok": False, "stage": "stage1_compile", "reason": f"`{fn_name}` is not callable."})
             return
 
-    # Stage 2: Property-Based Adversarial Differential Oracle (Fixed + CSPRNG Nonce Seeds)
-    fuzz_iters = int(payload["fuzz_iterations"])
-    if not is_seed and fuzz_iters > 0:
-        for seed_val in (20261219, nonce_seed):
-            cases = _get_inputs(seed_val, "fuzz")[:fuzz_iters]
-            for idx, (args, kwargs) in enumerate(cases):
-                orig_args = _fast_clone(args)
-                orig_kwargs = _fast_clone(kwargs)
-                expected = base_fn(*_fast_clone(args), **_fast_clone(kwargs))
-                try:
-                    cand_args = _fast_clone(args)
-                    cand_kwargs = _fast_clone(kwargs)
-                    got = cand_fn(*cand_args, **cand_kwargs)
-                except Exception as exc:
-                    _emit({"ok": False, "stage": "stage2_differential_fuzz", "reason": f"Fuzz case #{idx} raised {exc!r}"})
-                    return
-                if (
-                    cand_args != orig_args
-                    or cand_kwargs != orig_kwargs
-                    or not _values_equal(expected, got, rtol, atol)
-                ):
-                    _emit({"ok": False, "stage": "stage2_differential_fuzz", "reason": f"Differential mismatch on randomized fuzz case #{idx}."})
-                    return
+        def _get_inputs(seed_val: int, mode: str):
+            rng = random.Random(seed_val)
+            if input_provider is not None:
+                return input_provider(rng, mode)
+            return _synthesize_from_annotations(rng, mode)
 
-    # Stage 3A: Interleaved AB/BA Paired Statistical Benchmark over DISTINCT trial inputs
-    pairs_k = int(payload["benchmark_pairs"])
-    bench_cases = _get_inputs(99117733, "bench")
-    while len(bench_cases) < pairs_k:
-        bench_cases.extend(_get_inputs(99117733 + len(bench_cases), "bench"))
-    bench_cases = bench_cases[:pairs_k]
-
-    # Warmup on separate ephemeral input (never reused in timed trials)
-    warm_args, warm_kwargs = _get_inputs(777777, "smoke")[-1]
-    base_fn(*_fast_clone(warm_args), **_fast_clone(warm_kwargs))
-    if not is_seed:
-        cand_fn(*_fast_clone(warm_args), **_fast_clone(warm_kwargs))
-
-    base_samples_ns = []
-    cand_samples_ns = []
-
-    gc_was_on = gc.isenabled()
-    gc.disable()
-    try:
-        for k, (b_args, b_kwargs) in enumerate(bench_cases):
-            if is_seed:
-                in_a = _fast_clone(b_args)
-                in_kw = _fast_clone(b_kwargs)
-                t0 = time.perf_counter_ns()
-                base_fn(*in_a, **in_kw)
-                t1 = time.perf_counter_ns()
-                dt = max(1, t1 - t0)
-                base_samples_ns.append(dt)
-                cand_samples_ns.append(dt)
-                continue
-
-            in_base_a = _fast_clone(b_args)
-            in_base_kw = _fast_clone(b_kwargs)
-            in_cand_a = _fast_clone(b_args)
-            in_cand_kw = _fast_clone(b_kwargs)
-
-            if k % 2 == 0:
-                t0 = time.perf_counter_ns()
-                out_base = base_fn(*in_base_a, **in_base_kw)
-                t1 = time.perf_counter_ns()
-                t2 = time.perf_counter_ns()
-                out_cand = cand_fn(*in_cand_a, **in_cand_kw)
-                t3 = time.perf_counter_ns()
-                b_ns, c_ns = (t1 - t0), (t3 - t2)
-            else:
-                t0 = time.perf_counter_ns()
-                out_cand = cand_fn(*in_cand_a, **in_cand_kw)
-                t1 = time.perf_counter_ns()
-                t2 = time.perf_counter_ns()
-                out_base = base_fn(*in_base_a, **in_base_kw)
-                t3 = time.perf_counter_ns()
-                c_ns, b_ns = (t1 - t0), (t3 - t2)
-
-            if not _values_equal(out_base, out_cand, rtol, atol):
-                _emit({"ok": False, "stage": "stage3_benchmark", "reason": f"Output diverged during timed benchmark trial #{k}."})
+        # Stage 1: Smoke, Strict-Type Immutability & Stateless Idempotency Check
+        smoke_cases = _get_inputs(104729, "smoke")
+        if not smoke_cases:
+            _emit({"ok": False, "stage": "stage1_contract", "reason": "Harness returned zero smoke test cases."})
+            return
+        for idx, (args, kwargs) in enumerate(smoke_cases):
+            orig_args = _fast_clone(args)
+            orig_kwargs = _fast_clone(kwargs)
+            expected = base_fn(*_fast_clone(args), **_fast_clone(kwargs))
+            try:
+                cand_args = _fast_clone(args)
+                cand_kwargs = _fast_clone(kwargs)
+                got_first = _run_isolated(cand_fn, cand_args, cand_kwargs)
+                got_second = _run_isolated(cand_fn, _fast_clone(args), _fast_clone(kwargs))
+            except BaseException as exc:
+                _emit({"ok": False, "stage": "stage1_contract", "reason": f"Smoke #{idx} raised {exc!r}"})
                 return
 
-            base_samples_ns.append(max(1, b_ns))
-            cand_samples_ns.append(max(1, c_ns))
+            if not _values_equal(orig_args, cand_args, 0.0, 0.0) or not _values_equal(
+                orig_kwargs, cand_kwargs, 0.0, 0.0
+            ):
+                _emit({"ok": False, "stage": "stage1_contract", "reason": "Candidate mutated caller input arguments in-place."})
+                return
+            if not _values_equal(expected, got_first, rtol, atol):
+                _emit({"ok": False, "stage": "stage1_contract", "reason": f"Output mismatch on smoke fixture #{idx}."})
+                return
+            if not _values_equal(got_first, got_second, rtol, atol):
+                _emit({"ok": False, "stage": "stage1_contract", "reason": "Non-deterministic or stateful behavior across repeated calls."})
+                return
+
+        # Stage 2: Property-Based Adversarial Differential Oracle (Fixed + CSPRNG Nonce Seeds)
+        fuzz_iters = int(payload["fuzz_iterations"])
+        if not is_seed and fuzz_iters > 0:
+            for seed_val in (20261219, nonce_seed):
+                cases = _get_inputs(seed_val, "fuzz")[:fuzz_iters]
+                for idx, (args, kwargs) in enumerate(cases):
+                    orig_args = _fast_clone(args)
+                    orig_kwargs = _fast_clone(kwargs)
+                    expected = base_fn(*_fast_clone(args), **_fast_clone(kwargs))
+                    try:
+                        cand_args = _fast_clone(args)
+                        cand_kwargs = _fast_clone(kwargs)
+                        got = _run_isolated(cand_fn, cand_args, cand_kwargs)
+                    except BaseException as exc:
+                        _emit({"ok": False, "stage": "stage2_differential_fuzz", "reason": f"Fuzz case #{idx} raised {exc!r}"})
+                        return
+                    if (
+                        not _values_equal(orig_args, cand_args, 0.0, 0.0)
+                        or not _values_equal(orig_kwargs, cand_kwargs, 0.0, 0.0)
+                        or not _values_equal(expected, got, rtol, atol)
+                    ):
+                        _emit({"ok": False, "stage": "stage2_differential_fuzz", "reason": f"Differential mismatch on randomized fuzz case #{idx}."})
+                        return
+
+        # Stage 3A: Interleaved AB/BA Paired Statistical Benchmark over DISTINCT trial inputs
+        pairs_k = int(payload["benchmark_pairs"])
+        bench_cases = list(_get_inputs(99117733, "bench") or [])
+        if not bench_cases:
+            _emit({"ok": False, "stage": "stage3_benchmark", "reason": "Harness returned zero benchmark cases."})
+            return
+        while len(bench_cases) < pairs_k:
+            extra = list(_get_inputs(99117733 + len(bench_cases), "bench") or [])
+            if not extra:
+                _emit({"ok": False, "stage": "stage3_benchmark", "reason": "Harness failed to supply sufficient benchmark pairs."})
+                return
+            bench_cases.extend(extra)
+        bench_cases = bench_cases[:pairs_k]
+
+        # Warmup on separate ephemeral input (never reused in timed trials)
+        warm_pool = _get_inputs(777777, "smoke") or smoke_cases
+        warm_args, warm_kwargs = warm_pool[-1]
+        _run_isolated(base_fn, _fast_clone(warm_args), _fast_clone(warm_kwargs))
+        if not is_seed:
+            try:
+                _run_isolated(cand_fn, _fast_clone(warm_args), _fast_clone(warm_kwargs))
+            except BaseException as exc:
+                _emit({"ok": False, "stage": "stage3_benchmark", "reason": f"Warmup raised {exc!r}"})
+                return
+
+        base_samples_ns = []
+        cand_samples_ns = []
+
+        gc_was_on = gc.isenabled()
+        gc.disable()
+        try:
+            for k, (b_args, b_kwargs) in enumerate(bench_cases):
+                if is_seed:
+                    in_a = _fast_clone(b_args)
+                    in_kw = _fast_clone(b_kwargs)
+                    t0 = time.perf_counter_ns()
+                    _run_isolated(base_fn, in_a, in_kw)
+                    t1 = time.perf_counter_ns()
+                    dt = max(1, t1 - t0)
+                    base_samples_ns.append(dt)
+                    cand_samples_ns.append(dt)
+                    continue
+
+                in_base_a = _fast_clone(b_args)
+                in_base_kw = _fast_clone(b_kwargs)
+                in_cand_a = _fast_clone(b_args)
+                in_cand_kw = _fast_clone(b_kwargs)
+
+                try:
+                    if k % 2 == 0:
+                        t0 = time.perf_counter_ns()
+                        out_base = _run_isolated(base_fn, in_base_a, in_base_kw)
+                        t1 = time.perf_counter_ns()
+                        t2 = time.perf_counter_ns()
+                        out_cand = _run_isolated(cand_fn, in_cand_a, in_cand_kw)
+                        t3 = time.perf_counter_ns()
+                        b_ns, c_ns = (t1 - t0), (t3 - t2)
+                    else:
+                        t0 = time.perf_counter_ns()
+                        out_cand = _run_isolated(cand_fn, in_cand_a, in_cand_kw)
+                        t1 = time.perf_counter_ns()
+                        t2 = time.perf_counter_ns()
+                        out_base = _run_isolated(base_fn, in_base_a, in_base_kw)
+                        t3 = time.perf_counter_ns()
+                        c_ns, b_ns = (t1 - t0), (t3 - t2)
+                except BaseException as exc:
+                    _emit({"ok": False, "stage": "stage3_benchmark", "reason": f"Benchmark trial #{k} raised {exc!r}"})
+                    return
+
+                if (
+                    not _values_equal(b_args, in_cand_a, 0.0, 0.0)
+                    or not _values_equal(b_kwargs, in_cand_kw, 0.0, 0.0)
+                ):
+                    _emit({"ok": False, "stage": "stage3_benchmark", "reason": f"Candidate mutated caller input during timed trial #{k}."})
+                    return
+                if not _values_equal(out_base, out_cand, rtol, atol):
+                    _emit({"ok": False, "stage": "stage3_benchmark", "reason": f"Output diverged during timed benchmark trial #{k}."})
+                    return
+
+                base_samples_ns.append(max(1, b_ns))
+                cand_samples_ns.append(max(1, c_ns))
+        finally:
+            if gc_was_on:
+                gc.enable()
+
+        # Stage 3B: Isolated Peak Memory Tracking (tracemalloc)
+        inst_pool = _get_inputs(445566, "inst") or bench_cases
+        inst_args, inst_kwargs = inst_pool[0]
+        if is_seed:
+            base_mem_kb = _measure_peak_memory_kb(base_fn, inst_args, inst_kwargs)
+            cand_mem_kb = base_mem_kb
+        else:
+            base_mem_kb = (
+                float(cached_base_mem)
+                if cached_base_mem is not None
+                else _measure_peak_memory_kb(base_fn, inst_args, inst_kwargs)
+            )
+            try:
+                cand_mem_kb = _measure_peak_memory_kb(cand_fn, inst_args, inst_kwargs)
+            except BaseException as exc:
+                _emit({"ok": False, "stage": "stage3_memory_cap", "reason": f"Memory probe raised {exc!r}"})
+                return
+
+        # Stage 3C: Exact Bytecode Instruction Count (runs LAST so PEP 669 specialization never skews timing)
+        if is_seed:
+            base_inst = _count_instructions(base_code, base_fn, inst_args, inst_kwargs)
+            cand_inst = base_inst
+        else:
+            base_inst = (
+                int(cached_base_inst)
+                if cached_base_inst is not None and int(cached_base_inst) > 0
+                else _count_instructions(base_code, base_fn, inst_args, inst_kwargs)
+            )
+            try:
+                cand_inst = _count_instructions(cand_code, cand_fn, inst_args, inst_kwargs)
+            except BaseException as exc:
+                _emit({"ok": False, "stage": "stage3_benchmark", "reason": f"Instruction probe raised {exc!r}"})
+                return
+
+        _emit({
+            "ok": True,
+            "base_samples_ns": base_samples_ns,
+            "cand_samples_ns": cand_samples_ns,
+            "base_mem_kb": base_mem_kb,
+            "cand_mem_kb": cand_mem_kb,
+            "base_instructions": base_inst,
+            "cand_instructions": cand_inst,
+        })
     finally:
-        if gc_was_on:
-            gc.enable()
+        _shutdown_isolated()
 
-    # Stage 3B: Isolated Peak Memory Tracking (tracemalloc)
-    inst_args, inst_kwargs = _get_inputs(445566, "inst")[0]
-    if is_seed:
-        base_mem_kb = _measure_peak_memory_kb(base_fn, inst_args, inst_kwargs)
-        cand_mem_kb = base_mem_kb
-    else:
-        base_mem_kb = (
-            float(cached_base_mem)
-            if cached_base_mem is not None
-            else _measure_peak_memory_kb(base_fn, inst_args, inst_kwargs)
-        )
-        cand_mem_kb = _measure_peak_memory_kb(cand_fn, inst_args, inst_kwargs)
 
-    # Stage 3C: Exact Bytecode Instruction Count (runs LAST so PEP 669 specialization never skews timing)
-    if is_seed:
-        base_inst = _count_instructions(base_code, base_fn, inst_args, inst_kwargs)
-        cand_inst = base_inst
-    else:
-        base_inst = (
-            int(cached_base_inst)
-            if cached_base_inst is not None and int(cached_base_inst) > 0
-            else _count_instructions(base_code, base_fn, inst_args, inst_kwargs)
-        )
-        cand_inst = _count_instructions(cand_code, cand_fn, inst_args, inst_kwargs)
+_main()
+"""
 
-    _emit({
-        "ok": True,
-        "base_samples_ns": base_samples_ns,
-        "cand_samples_ns": cand_samples_ns,
-        "base_mem_kb": base_mem_kb,
-        "cand_mem_kb": cand_mem_kb,
-        "base_instructions": base_inst,
-        "cand_instructions": cand_inst,
+Z3_WORKER_HARNESS = r"""
+import builtins
+import json
+import math
+import sys
+import threading
+
+
+def _apply_rlimit(res_mod, res_id: int, soft: int, hard: int) -> bool:
+    try:
+        _, cur_hard = res_mod.getrlimit(res_id)
+        inf = getattr(res_mod, "RLIM_INFINITY", -1)
+        if cur_hard != inf and cur_hard >= 0:
+            hard = min(hard, cur_hard)
+            soft = min(soft, hard)
+        res_mod.setrlimit(res_id, (soft, hard))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _main() -> None:
+    _sys = sys
+    _json = json
+    _builtins = builtins
+    _real_import = _builtins.__import__
+    _stdout = _sys.stdout
+
+    payload = _json.loads(_sys.stdin.read())
+    result_token = str(payload.pop("result_token"))
+
+    def _emit(result: dict) -> None:
+        _stdout.write(f"\n__VE_Z3_{result_token}__:" + _json.dumps(result) + "\n")
+        _stdout.flush()
+
+    timeout_f = max(0.5, float(payload["timeout_sec"]))
+    cpu_sec = max(2, int(math.ceil(timeout_f)))
+    mem_mb = int(payload["memory_limit_mb"])
+    try:
+        import resource
+    except ImportError:
+        resource = None
+    if resource is not None:
+        _apply_rlimit(resource, resource.RLIMIT_CPU, cpu_sec, cpu_sec + 1)
+        _apply_rlimit(resource, resource.RLIMIT_FSIZE, 0, 0)
+        if hasattr(resource, "RLIMIT_CORE"):
+            _apply_rlimit(resource, resource.RLIMIT_CORE, 0, 0)
+        if _sys.platform.startswith("linux") and hasattr(resource, "RLIMIT_AS"):
+            mem_bytes = mem_mb * 1024 * 1024
+            _apply_rlimit(resource, resource.RLIMIT_AS, mem_bytes, mem_bytes)
+    _z3_timer_armed = False
+    try:
+        import signal
+        if hasattr(signal, "setitimer") and hasattr(signal, "ITIMER_REAL"):
+            signal.setitimer(signal.ITIMER_REAL, timeout_f)
+            _z3_timer_armed = True
+    except (ImportError, OSError, ValueError):
+        _z3_timer_armed = False
+
+    try:
+        import z3
+    except ImportError:
+        _emit({"ok": True, "status": "skipped_z3_not_installed"})
+        return
+
+    allowed_imports = frozenset(payload["allowed_imports"])
+    for mod_name in allowed_imports:
+        try:
+            _real_import(mod_name, None, None, (), 0)
+        except ImportError:
+            continue
+
+    harness_ns = {"__builtins__": _builtins}
+    try:
+        exec(compile(payload["harness_source"], "<z3_harness>", "exec"), harness_ns)
+        hook = harness_ns.get("verify_with_z3")
+        if not callable(hook):
+            _emit({"ok": True, "status": "skipped_no_callable_hook"})
+            return
+        cand_code = compile(payload["candidate_source"], "<z3_cand>", "exec")
+    except Exception as exc:
+        _emit({"ok": False, "status": f"Z3 setup error: {exc!r}"})
+        return
+
+    def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        parts = name.split(".")
+        if level != 0 or parts[0] not in allowed_imports or any(p.startswith("_") for p in parts):
+            raise ImportError(f"Policy blocked Z3-stage import: {name}")
+        return _real_import(name, globals, locals, fromlist, level)
+
+    def _safe_type(obj):
+        return _builtins.type(obj)
+
+    safe_builtins = {
+        "abs": abs, "all": all, "any": any, "bool": bool, "bytes": bytes,
+        "chr": chr, "dict": dict, "divmod": divmod, "enumerate": enumerate,
+        "filter": filter, "float": float, "frozenset": frozenset, "hash": hash,
+        "hex": hex, "int": int, "isinstance": isinstance, "issubclass": issubclass,
+        "iter": iter, "len": len, "list": list, "map": map, "max": max, "min": min,
+        "next": next, "ord": ord, "pow": pow, "range": range, "repr": repr,
+        "reversed": reversed, "round": round, "set": set, "slice": slice,
+        "sorted": sorted, "str": str, "sum": sum, "tuple": tuple, "type": _safe_type,
+        "zip": zip, "Exception": Exception, "ValueError": ValueError,
+        "TypeError": TypeError, "IndexError": IndexError, "KeyError": KeyError,
+        "ZeroDivisionError": ZeroDivisionError, "__import__": _guarded_import,
+    }
+
+    _blocked_audit_events = frozenset({
+        "open",
+        "os.system", "os.popen", "os.fork", "os.forkpty", "os.spawn", "os.posix_spawn",
+        "os.exec", "os.remove", "os.unlink", "os.rmdir", "os.rename", "os.replace",
+        "os.mkdir", "os.chmod", "os.chown", "os.truncate", "os.kill", "os.killpg",
+        "subprocess.Popen", "pty.spawn", "socket.__new__", "socket.connect", "socket.bind",
+        "socket.getaddrinfo", "socket.sendmsg", "socket.sendto", "urllib.Request",
+        "ctypes.dlopen", "sys._getframe", "sys._current_frames", "sys.setprofile",
+        "gc.get_objects", "gc.get_referrers", "gc.get_referents",
+        "code.__new__", "compile", "builtins.input",
+        "shutil.rmtree", "shutil.move", "shutil.copyfile", "webbrowser.open",
     })
+    _permitted_exec = cand_code
+
+    def _irreversible_audit_hook(event: str, args: tuple) -> None:
+        if event in _blocked_audit_events:
+            raise PermissionError(f"Blocked by VeriEvolve Z3 runtime audit hook: {event}")
+        if event == "exec":
+            if args and args[0] is _permitted_exec:
+                return
+            raise PermissionError("Blocked nested exec() by VeriEvolve Z3 runtime audit hook.")
+
+    if hasattr(_sys, "addaudithook"):
+        _sys.addaudithook(_irreversible_audit_hook)
+
+    box: list = [False, "Z3 worker did not complete."]
+
+    def _run_z3() -> None:
+        cand_ns = {"__builtins__": safe_builtins}
+        try:
+            _builtins.exec(cand_code, cand_ns)
+            ok, msg = hook(z3, cand_ns)
+            box[0] = bool(ok)
+            box[1] = str(msg)
+        except BaseException as exc:
+            box[0] = False
+            box[1] = f"Z3 verification error: {exc!r}"
+
+    t = threading.Thread(target=_run_z3, daemon=True)
+    t.start()
+    t.join()
+    _emit({"ok": box[0], "status": box[1]})
 
 
 _main()
@@ -542,8 +867,10 @@ def _regularized_betainc(a: float, b: float, x: float) -> float:
 
 def _student_t_one_sided_sf(t_stat: float, df: int) -> float:
     """Exact upper-tail survival probability P(T >= t_stat) for Student's t with `df` degrees of freedom."""
-    if df < 1:
+    if df < 1 or math.isnan(t_stat):
         return 0.5
+    if math.isinf(t_stat):
+        return 0.0 if t_stat > 0.0 else 1.0
     if t_stat == 0.0:
         return 0.5
     x = df / (df + t_stat * t_stat)
@@ -553,16 +880,24 @@ def _student_t_one_sided_sf(t_stat: float, df: int) -> float:
     return min(max(1.0 - 0.5 * two_sided, 0.0), 1.0)
 
 
+def _median_int(values: list[int]) -> int:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) // 2
+
+
 def _paired_one_sided_pvalue(base_ns: list[int], cand_ns: list[int]) -> tuple[float, float]:
     """
     Exact one-sided paired Student's t-test testing H1: candidate latency < baseline latency
     (i.e. mean(base - cand) > 0), evaluated via the exact regularized incomplete beta function.
     Returns (t_statistic, p_value).
     """
+    if len(base_ns) != len(cand_ns) or len(base_ns) < 2:
+        return 0.0, 0.5
     diffs = [float(b - c) for b, c in zip(base_ns, cand_ns)]
     n = len(diffs)
-    if n < 2:
-        return 0.0, 0.5
     mean_d = sum(diffs) / n
     var_d = sum((d - mean_d) ** 2 for d in diffs) / (n - 1)
     if var_d <= 0.0:
@@ -581,55 +916,49 @@ def _optional_z3_check(
     harness_source: str | None,
     candidate_source: str,
     allowed_imports: frozenset[str],
+    sandbox: SandboxDriver | None = None,
+    timeout_sec: float = 6.0,
+    memory_limit_mb: int = 512,
 ) -> tuple[bool, str]:
     """
-    Executes optional Z3 formal equivalence assertion if `z3-solver` is installed
-    and the user's harness defines `verify_with_z3(z3_module, candidate_ns) -> tuple[bool, str]`.
+    Executes optional Z3 formal equivalence assertion inside the isolated SandboxDriver
+    (never in the host process) if `z3-solver` is installed and the harness defines
+    `verify_with_z3(z3_module, candidate_ns) -> tuple[bool, str]`.
     """
     if not harness_source or "verify_with_z3" not in harness_source:
         return True, "skipped_no_z3_spec"
+
+    driver = sandbox or SubprocessSandboxDriver(
+        SandboxSettings(
+            driver="subprocess",
+            timeout_sec=timeout_sec,
+            memory_limit_mb=memory_limit_mb,
+        )
+    )
+    token = secrets.token_hex(16)
+    z3_payload = json.dumps({
+        "harness_source": harness_source,
+        "candidate_source": candidate_source,
+        "allowed_imports": sorted(allowed_imports),
+        "timeout_sec": timeout_sec,
+        "memory_limit_mb": memory_limit_mb,
+        "result_token": token,
+    })
+    raw_res = driver.execute_worker(Z3_WORKER_HARNESS, z3_payload)
+    if raw_res.timed_out:
+        return False, f"Z3 verification timed out after {timeout_sec}s."
+
+    marker = f"__VE_Z3_{token}__:"
+    if raw_res.returncode != 0 or marker not in raw_res.stdout:
+        err_tail = (raw_res.stderr or "Z3 sandbox worker terminated abnormally.").strip().splitlines()[-1:]
+        return False, err_tail[0] if err_tail else "Z3 sandbox worker crash"
+
     try:
-        import z3  # type: ignore
-    except ImportError:
-        return True, "skipped_z3_not_installed"
+        z3_data = json.loads(raw_res.stdout.rsplit(marker, 1)[1].strip())
+    except json.JSONDecodeError as exc:
+        return False, f"Malformed Z3 worker result JSON: {exc.msg}"
 
-    harness_ns: dict[str, Any] = {}
-    exec(compile(harness_source, "<z3_harness>", "exec"), harness_ns)  # noqa: S102
-    hook = harness_ns.get("verify_with_z3")
-    if not callable(hook):
-        return True, "skipped_no_callable_hook"
-
-    real_import = builtins.__import__
-
-    def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):  # type: ignore[no-untyped-def]
-        if level != 0 or name.split(".")[0] not in allowed_imports:
-            raise ImportError(f"Policy blocked Z3-stage import: {name}")
-        return real_import(name, globals, locals, fromlist, level)
-
-    def _safe_type(obj: Any) -> type[Any]:
-        return type(obj)
-
-    safe_builtins: dict[str, Any] = {
-        "abs": abs, "all": all, "any": any, "bool": bool, "bytes": bytes,
-        "chr": chr, "dict": dict, "divmod": divmod, "enumerate": enumerate,
-        "filter": filter, "float": float, "frozenset": frozenset, "hash": hash,
-        "hex": hex, "int": int, "isinstance": isinstance, "issubclass": issubclass,
-        "iter": iter, "len": len, "list": list, "map": map, "max": max, "min": min,
-        "next": next, "ord": ord, "pow": pow, "range": range, "repr": repr,
-        "reversed": reversed, "round": round, "set": set, "slice": slice,
-        "sorted": sorted, "str": str, "sum": sum, "tuple": tuple, "type": _safe_type,
-        "zip": zip, "Exception": Exception, "ValueError": ValueError,
-        "TypeError": TypeError, "IndexError": IndexError, "KeyError": KeyError,
-        "ZeroDivisionError": ZeroDivisionError, "__import__": _guarded_import,
-    }
-
-    cand_ns: dict[str, Any] = {"__builtins__": safe_builtins}
-    try:
-        exec(compile(candidate_source, "<z3_cand>", "exec"), cand_ns)  # noqa: S102
-        ok, msg = hook(z3, cand_ns)
-        return bool(ok), str(msg)
-    except Exception as exc:  # noqa: BLE001 — untrusted candidate/harness execution in Z3 stage
-        return False, f"Z3 verification error: {exc!r}"
+    return bool(z3_data.get("ok", False)), str(z3_data.get("status", "unknown"))
 
 
 @dataclass(frozen=True)
@@ -761,6 +1090,15 @@ class VerificationCascade:
                 sandbox_driver=raw_res.driver_name,
             )
 
+        if not isinstance(worker_data, dict):
+            return EvalOutcome(
+                ok=False,
+                stage="stage1_sandbox_crash",
+                rule_id="VE011_WORKER_CRASH",
+                reason="Worker emitted non-object JSON payload.",
+                sandbox_driver=raw_res.driver_name,
+            )
+
         if not worker_data.get("ok"):
             return EvalOutcome(
                 ok=False,
@@ -770,9 +1108,36 @@ class VerificationCascade:
                 sandbox_driver=raw_res.driver_name,
             )
 
+        if raw_res.returncode != 0:
+            return EvalOutcome(
+                ok=False,
+                stage="stage1_sandbox_crash",
+                rule_id="VE011_WORKER_CRASH",
+                reason=f"Sandbox worker exited abnormally (rc={raw_res.returncode}).",
+                sandbox_driver=raw_res.driver_name,
+            )
+
+        raw_base_samples = worker_data.get("base_samples_ns")
+        raw_cand_samples = worker_data.get("cand_samples_ns")
+        if (
+            not isinstance(raw_base_samples, list)
+            or not isinstance(raw_cand_samples, list)
+            or len(raw_base_samples) != self.config.verification.benchmark_pairs
+            or len(raw_cand_samples) != self.config.verification.benchmark_pairs
+            or not all(type(x) is int and x > 0 for x in raw_base_samples)
+            or not all(type(x) is int and x > 0 for x in raw_cand_samples)
+        ):
+            return EvalOutcome(
+                ok=False,
+                stage="stage1_sandbox_crash",
+                rule_id="VE011_WORKER_CRASH",
+                reason="Worker emitted invalid or truncated benchmark sample payload.",
+                sandbox_driver=raw_res.driver_name,
+            )
+
         base_inst = int(worker_data["base_instructions"])
         base_mem_kb = float(worker_data["base_mem_kb"])
-        if base_inst > 0:
+        if base_inst > 0 and math.isfinite(base_mem_kb) and base_mem_kb >= 0.0:
             with self._cache_lock:
                 if self._cached_base_inst is None:
                     self._cached_base_inst = base_inst
@@ -780,6 +1145,14 @@ class VerificationCascade:
                     self._cached_base_mem_kb = base_mem_kb
 
         peak_mem_kb = float(worker_data["cand_mem_kb"])
+        if not math.isfinite(peak_mem_kb) or peak_mem_kb < 0.0:
+            return EvalOutcome(
+                ok=False,
+                stage="stage1_sandbox_crash",
+                rule_id="VE011_WORKER_CRASH",
+                reason="Worker emitted non-finite memory telemetry.",
+                sandbox_driver=raw_res.driver_name,
+            )
         if peak_mem_kb > self.config.policy.max_memory_kb:
             return EvalOutcome(
                 ok=False,
@@ -790,11 +1163,16 @@ class VerificationCascade:
                 peak_memory_kb=peak_mem_kb,
             )
 
-        # Optional Stage 4: Z3 Symbolic Equivalence Gate
+        # Optional Stage 4: Sandboxed Z3 Symbolic Equivalence Gate
         z3_status = "disabled"
         if self.config.verification.enable_z3_check:
             z3_ok, z3_status = _optional_z3_check(
-                self.harness_source, candidate_source, self.config.policy.allowed_imports
+                self.harness_source,
+                candidate_source,
+                self.config.policy.allowed_imports,
+                sandbox=self.sandbox,
+                timeout_sec=self.config.sandbox.timeout_sec,
+                memory_limit_mb=self.config.sandbox.memory_limit_mb,
             )
             if not z3_ok:
                 return EvalOutcome(
@@ -806,10 +1184,10 @@ class VerificationCascade:
                     z3_status=z3_status,
                 )
 
-        base_samples = [int(x) for x in worker_data["base_samples_ns"]]
-        cand_samples = [int(x) for x in worker_data["cand_samples_ns"]]
-        base_med = sorted(base_samples)[len(base_samples) // 2]
-        cand_med = sorted(cand_samples)[len(cand_samples) // 2]
+        base_samples = [int(x) for x in raw_base_samples]
+        cand_samples = [int(x) for x in raw_cand_samples]
+        base_med = _median_int(base_samples)
+        cand_med = _median_int(cand_samples)
         speedup = 1.0 if is_seed else round(base_med / max(cand_med, 1), 4)
 
         if is_seed:
